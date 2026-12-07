@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VEd — Multi-Track Video Editor</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header id="topbar">
+      <h1>VEd <span class="phase">Multi-Track Editor</span></h1>
+      <div id="status">Idle — no media loaded (demo timeline: 60s)</div>
+      <button id="open-btn" type="button">Open Media…</button>
+      <button id="export-btn" type="button" title="Render offline and write to disk">Export…</button>
+    </header>
+
+    <div id="main-row">
+      <div id="stage-wrap">
+        <!-- Control is transferred to the Render Worker at boot; this element
+             is only a display surface afterwards. -->
+        <canvas id="viewport"></canvas>
+        <!-- CropOverlay appends its handles here -->
+      </div>
+      <aside id="inspector"></aside>
+    </div>
+
+    <section id="timeline">
+      <div id="timeline-toolbar">
+        <button id="tl-add-video" type="button" title="Add an empty video track">+ Video</button>
+        <button id="tl-add-audio" type="button" title="Add an empty audio track">+ Audio</button>
+        <span class="tb-sep"></span>
+        <button id="tl-split" type="button" title="Split selected clip at the playhead (or double-click a clip)">✂ Split</button>
+        <button id="tl-delete" type="button" title="Delete selected clip (Del)">🗑 Delete</button>
+        <span class="tb-sep"></span>
+        <button id="tl-zoom-out" type="button" title="Zoom out (Ctrl+wheel on timeline)">−</button>
+        <span id="zoom-label">40 px/s</span>
+        <button id="tl-zoom-in" type="button" title="Zoom in (Ctrl+wheel on timeline)">+</button>
+      </div>
+      <div id="timeline-body"><!-- TimelineView builds this --></div>
+    </section>
+
+    <footer id="transport">
+      <button id="play-btn" type="button">▶ Play</button>
+      <span id="time-label">00:00.0 / 00:00.0</span>
+      <input id="scrubber" type="range" min="0" max="1000" value="0" step="1" aria-label="Scrub timeline" />
+      <div id="telemetry">
+        <span id="main-fps">UI -- fps</span>
+        <span id="worker-fps">Render -- fps</span>
+        <span id="stall-count">Stalls: 0</span>
+      </div>
+    </footer>
+
+    <!-- Cross-origin isolation for static hosting: GitHub Pages cannot send
+         COOP/COEP headers, so a same-origin service worker injects them and
+         the page reloads once. No-op on dev/preview (Vite sends the headers). -->
+    <script>
+      (function () {
+        if (window.crossOriginIsolated || !('serviceWorker' in navigator)) return;
+        var RELOAD_KEY = 'ved-coi-reloaded';
+        navigator.serviceWorker.register('coi-sw.js').then(function () {
+          function maybeReload() {
+            if (window.crossOriginIsolated) return;
+            if (sessionStorage.getItem(RELOAD_KEY)) return; // never reload-loop
+            sessionStorage.setItem(RELOAD_KEY, '1');
+            location.reload();
+          }
+          if (navigator.serviceWorker.controller) { maybeReload(); return; }
+          navigator.serviceWorker.addEventListener('controllerchange', maybeReload, { once: true });
+          setTimeout(maybeReload, 2000); // clients.claim() fallback
+        }).catch(function () { /* registration failed — main.ts reports why */ });
+      })();
+    </script>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
