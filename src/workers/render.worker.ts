@@ -27,7 +27,7 @@ import type { FsFileHandleLike } from '../render/exporter';
 import { Compositor } from '../render/compositor';
 import { uploadVideoFrame } from '../render/glutil';
 import {
-  MAX_AUDIO_SLOTS, slotActive, trackFlags, trackGain,
+  MAX_AUDIO_SLOTS, slotActive,
 } from '../shared/audio-sab';
 
 // ── Thread state ────────────────────────────────────────────────────────────
@@ -72,6 +72,7 @@ wctx.onmessage = (e: MessageEvent<ToRenderMessage>): void => {
       break;
     case 'graph':
       applyGraph(msg.graph);
+      void compositor?.prepareImages(msg.graph).catch((err) => reportStatus(String(err)));
       break;
     case 'export-start':
       void startExport(msg.handle as FsFileHandleLike | null, msg.fps, msg.width, msg.height);
@@ -133,6 +134,9 @@ function init(
 
 function applyGraph(g: RenderGraphSnapshot): void {
   graph = g;
+  for (const [id, decoder] of decoders) {
+    if (!g.clips.some((c) => c.id === id)) { decoder.dispose(); decoders.delete(id); }
+  }
   for (const s of g.sources) sources.set(s.fileId, s);
 }
 
@@ -144,10 +148,10 @@ function onDataMessage(e: MessageEvent<DataFromDemux>): void {
     case 'index-data':
       sourceIndexes.set(msg.sourceId, msg.tracks);
       // Attach indexes to already-created decoders.
-      const dec = decoders.get(msg.sourceId);
-      if (dec) {
-        const t = msg.tracks.find((tr) => tr.trackIdx === dec.track.trackIdx);
-        if (t) dec.setIndex(t);
+      for (const dec of decoders.values()) {
+        if (dec.sourceId !== msg.sourceId) continue;
+        const track = msg.tracks.find((tr) => tr.trackIdx === dec.track.trackIdx);
+        if (track) dec.setIndex(track);
       }
       break;
     case 'samples-data': {
@@ -163,19 +167,6 @@ function onDataMessage(e: MessageEvent<DataFromDemux>): void {
         });
         break;
       }
-      const target = decoders.get(msg.sourceId);
-      if (!target || target.track.trackIdx !== msg.trackIdx) break; // stale/racing response
-      const batch: SampleBatch = {
-        first: msg.first,
-        count: msg.count,
-        buffer: msg.buffer,
-        ptsSec: msg.ptsSec,
-        dtsSec: msg.dtsSec,
-        sizes: msg.sizes,
-        offsetsRel: msg.offsetsRel,
-        keyframes: msg.keyframes,
-      };
-      target.onBatch(batch);
       break;
     }
     case 'samples-error':
@@ -302,10 +293,7 @@ function updateDecoders(seekAdopted: boolean): void {
     if (playheadSec < clip.timelineStart || playheadSec >= clipEnd(clip)) continue;
     const localTime = clip.inPoint + (playheadSec - clip.timelineStart);
     const z = trackZ.get(clip.trackId) ?? 0;
-    const cur = needed.get(clip.sourceId);
-    if (!cur || z > cur.z || (z === cur.z && clip.timelineStart > cur.clip.timelineStart)) {
-      needed.set(clip.sourceId, { clip, localTime, z });
-    }
+    needed.set(clip.id, { clip, localTime, z });
   }
 
   for (const need of needed.values()) {
@@ -317,14 +305,14 @@ function updateDecoders(seekAdopted: boolean): void {
       // Latest-Wins: newest target only, decoder reset to nearest keyframe.
       // (frontier < 0 means EOF — never "needs a seek"; just idle.)
       dec.seekTo(need.localTime);
-    } else if (frontier >= 0) {
+    } else {
       dec.setTarget(need.localTime);
     }
   }
 
   // Pause decoders whose clips went inactive (keep caches for quick re-entry).
   for (const [sourceId, dec] of decoders) {
-    if (!needed.has(sourceId)) dec.pause();
+    if (!needed.has(sourceId)) { dec.dispose(); decoders.delete(sourceId); }
   }
 
   updateAudioDecoders(seekAdopted);
@@ -341,7 +329,7 @@ function findVideoTrack(clip: ClipModel) {
 }
 
 function getOrCreateVideoDecoder(clip: ClipModel): SourceVideoDecoder | null {
-  const existing = decoders.get(clip.sourceId);
+  const existing = decoders.get(clip.id);
   if (existing) return existing;
 
   const gate = decoderGate.get(clip.sourceId);
@@ -369,9 +357,10 @@ function getOrCreateVideoDecoder(clip: ClipModel): SourceVideoDecoder | null {
   if (gate === 'pending') return null; // probe in flight
 
   // gate === 'ok' → commit.
-  const dec = new SourceVideoDecoder(clip.sourceId, vtrack, frameSink, requestData, reportStatus);
+  const dec = new SourceVideoDecoder(clip.sourceId, vtrack, frameSink,
+    (sid, tid, first, count) => requestData(sid, tid, first, count, (batch) => dec.onBatch(batch)), reportStatus);
   dec.setIndex(idx);
-  decoders.set(clip.sourceId, dec);
+  decoders.set(clip.id, dec);
   return dec;
 }
 // ── Audio clip scheduling (ring-slot producers) ─────────────────────────────
@@ -463,21 +452,38 @@ async function startExport(
   }
 
   exportMode = true;
+  const exportGraph = structuredClone(graph);
+  const exportDecoders = new Map<string, SourceVideoDecoder>();
+  let exportGl: WebGL2RenderingContext | null = null;
   const exp = new Exporter({
-    graph,
+    graph: exportGraph,
     fps,
     width,
     height,
-    getVideoDecoder: (sid) => decoders.get(sid) ?? null,
-    ensureVideoDecoder: (clip) => getOrCreateVideoDecoder(clip),
+    getVideoDecoder: (sid) => exportDecoders.get(sid) ?? null,
+    ensureVideoDecoder: (clip) => {
+      const existing = exportDecoders.get(clip.id);
+      if (existing) return existing;
+      const source = exportGraph.sources.find((s) => s.fileId === clip.sourceId);
+      if (source?.imageBlob) return null;
+      const track = source?.tracks.find((t) => t.trackIdx === clip.sourceTrackIdx);
+      const index = sourceIndexes.get(clip.sourceId)?.find((t) => t.trackIdx === clip.sourceTrackIdx);
+      const g = exportGl;
+      if (!track || !index || !g) throw new Error('Export source is not ready');
+      const decoder = new SourceVideoDecoder(clip.sourceId, track, {
+        upload: (frame) => uploadVideoFrame(g, frame, null),
+        release: (texture) => g.deleteTexture(texture),
+      }, (sid, tid, first, count) => requestData(sid, tid, first, count, (batch) => decoder.onBatch(batch)), reportStatus);
+      exportDecoders.set(clip.id, decoder);
+      decoder.setIndex(index);
+      return decoder;
+    },
     requestData: (s, t, f, c, onBatch) => requestData(s, t, f, c, onBatch),
     getOfflineIndex: (sid, tidx) => sourceIndexes.get(sid)?.find((x) => x.trackIdx === tidx),
     trackMixerState: (tIdx) => {
-      if (!audioSab || tIdx < 0) return { gain: 1, muted: false };
-      const i32 = new Int32Array(audioSab, 0, 8192 / 4);
-      const f64 = new Float64Array(audioSab, 8192, 4096 / 8);
-      const flags = Atomics.load(i32, trackFlags(tIdx));
-      return { gain: f64[trackGain(tIdx)], muted: (flags & 0b101) !== 0 };
+      const track = exportGraph.tracks[tIdx];
+      const solo = exportGraph.tracks.some((t) => t.kind === 'audio' && t.soloed);
+      return { gain: track?.gain ?? 1, muted: !track || track.muted || (solo && !track.soloed) };
     },
     postProgress: (fraction, stage) => post({ type: 'export-progress', fraction, stage }),
   });
@@ -489,6 +495,7 @@ async function startExport(
         alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: true,
       });
       if (!g2) throw new Error('export: WebGL2 context unavailable');
+      exportGl = g2;
       return new Compositor(g2);
     }, handle ? undefined : (bytes) => {
       // Memory mode (e2e): hand the muxed bytes back to the Main Thread.
@@ -497,8 +504,10 @@ async function startExport(
     });
     post({ type: 'export-done', bytesWritten: result.bytesWritten });
   } catch (err) {
-    post({ type: 'export-error', message: err instanceof Error ? err.message : String(err) });
+    if (exp.isCancelled) post({ type: 'export-cancelled' });
+    else post({ type: 'export-error', message: err instanceof Error ? err.message : String(err) });
   } finally {
+    for (const decoder of exportDecoders.values()) decoder.dispose();
     exporter = null;
     exportMode = false;
   }
@@ -506,6 +515,7 @@ async function startExport(
 
 // ── Display: full multi-track compositor (Phase 4) ──────────────────────────
 
+let animationUpdate: Promise<void> | null = null;
 function drawFrame(): void {
   const g = gl;
   const c = canvas;
@@ -515,13 +525,17 @@ function drawFrame(): void {
 
   // frameAt(clip): decoder cache lookup at the clip's local media time.
   const frameAt = (clip: ClipModel): CachedFrame | null => {
-    const dec = decoders.get(clip.sourceId);
+    const dec = decoders.get(clip.id);
     if (!dec) return null;
     const localTime = clip.inPoint + (playheadSec - clip.timelineStart);
     return dec.frameAt(localTime);
   };
 
   if (graph) {
+    if (!animationUpdate) {
+      animationUpdate = compositor.prepareAnimationFrames(graph, playheadSec)
+        .catch((err) => reportStatus(String(err))).finally(() => { animationUpdate = null; });
+    }
     compositor.render(graph, playheadSec, frameAt);
   } else {
     // No graph yet: clear to background through a minimal path.

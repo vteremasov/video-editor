@@ -105,5 +105,6 @@ export type FromRenderMessage =
   | { type: 'export-progress'; fraction: number; stage: string }
   | { type: 'export-done'; bytesWritten: number }
   | { type: 'export-error'; message: string }
+  | { type: 'export-cancelled' }
   /** Memory-mode export (e2e): the muxed file bytes, transferred. */
   | { type: 'export-memory'; bytes: ArrayBuffer };

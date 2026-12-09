@@ -1,0 +1,21 @@
+import assert from 'node:assert/strict';
+import { packProject, unpackProject } from '../src/shared/project';
+import { EditorStore } from '../src/ui/store';
+import { webpAnimation } from '../src/shared/webp';
+import { readFile } from 'node:fs/promises';
+const file = new File([await readFile('public/media/test-animated.webp')], 'test-animated.webp', { type: 'image/webp' });
+const animation = webpAnimation(new Uint8Array(await file.arrayBuffer()));
+assert.equal(animation?.starts.length, 5);
+assert.ok(Math.abs(animation!.duration - 1) < .001);
+const store = new EditorStore();
+store.addSource({ fileId: 'image', name: file.name, sizeBytes: file.size, durationSec: 1, imageBlob: file, originalFile: file, animation,
+  tracks: [{ trackIdx: 0, kind: 'video', codecString: 'webp', description: null, width: 160, height: 90, sampleRate: 0, channelCount: 0, durationSec: 1, sampleCount: 5, keyframeCount: 5 }] });
+store.updateClip(store.clips[0].id, { x: .2, opacity: .8 });
+const archive = packProject(store.snapshot());
+const restored = await unpackProject(archive);
+assert.deepEqual(restored.clips, store.clips);
+assert.deepEqual(new Uint8Array(await restored.sources[0].originalFile!.arrayBuffer()), new Uint8Array(await file.arrayBuffer()));
+assert.deepEqual(restored.sources[0].animation, animation);
+await assert.rejects(unpackProject(archive.slice(0, archive.size - 1)), /truncated/);
+await assert.rejects(unpackProject(new Blob(['garbage'])), /not a VEd/);
+console.log('Portable project round-trip, media bytes, animation timing and corrupt archive rejection passed');

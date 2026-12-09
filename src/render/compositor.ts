@@ -18,6 +18,8 @@
  */
 
 import type { RenderGraphSnapshot, ClipModel } from '../shared/editor-state';
+import { imageDecoder, animationFrame } from '../shared/webp';
+import type { ImageDecoderLike } from '../shared/webp';
 import type { CachedFrame } from './decoder';
 import { createProgram, Uniforms, createRenderTarget, resizeRenderTarget, deleteRenderTarget } from './glutil';
 import type { RenderTarget } from './glutil';
@@ -98,6 +100,79 @@ export class Compositor {
   private width = 1;
   private height = 1;
   private disposed = false;
+  private animations = new Map<string, { decoder: ImageDecoderLike; frames: Map<number, CachedFrame>; pending: Promise<void> | null }>();
+  async prepareAnimationFrames(graph: RenderGraphSnapshot, time: number): Promise<void> {
+    for (const clip of graph.clips) {
+      const source = graph.sources.find((s) => s.fileId === clip.sourceId);
+      if (!source?.animation || time < clip.timelineStart || time >= clipEnd(clip)) continue;
+      const state = this.animations.get(source.fileId);
+      if (!state) continue;
+      const index = animationFrame(source.animation.starts, clip.inPoint + time - clip.timelineStart);
+      if (state.frames.has(index)) continue;
+      if (state.pending) await state.pending;
+      if (state.frames.has(index)) continue;
+      const load = state.decoder.decode({ frameIndex: index }).then(({ image }) => {
+        try {
+          if (this.disposed) return;
+          const gl = this.gl; const texture = gl.createTexture();
+          if (!texture) throw new Error('Unable to allocate animation texture');
+          gl.bindTexture(gl.TEXTURE_2D, texture);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+          state.frames.set(index, { texture, width: image.displayWidth, height: image.displayHeight, ptsSec: source.animation!.starts[index] });
+          // Bound GPU memory while retaining enough neighboring frames for scrubbing.
+          while (state.frames.size > 12) { const key = state.frames.keys().next().value!; gl.deleteTexture(state.frames.get(key)!.texture); state.frames.delete(key); }
+        } finally { image.close(); }
+      });
+      state.pending = load;
+      try { await load; } finally { if (state.pending === load) state.pending = null; }
+    }
+  }
+  private images = new Map<string, CachedFrame>();
+  private imageLoads = new Map<string, Promise<void>>();
+
+  async prepareImages(graph: RenderGraphSnapshot): Promise<void> {
+    const wanted = new Set(graph.sources.filter((s) => s.imageBlob).map((s) => s.fileId));
+    for (const [id, frame] of this.images) {
+      if (!wanted.has(id)) {
+        this.gl.deleteTexture(frame.texture); this.images.delete(id); this.imageLoads.delete(id);
+        const animation = this.animations.get(id);
+        if (animation) { animation.decoder.close(); for (const f of animation.frames.values()) this.gl.deleteTexture(f.texture); this.animations.delete(id); }
+      }
+    }
+    await Promise.all(graph.sources.filter((s) => s.imageBlob).map((source) => {
+      let load = this.imageLoads.get(source.fileId);
+      if (!load) {
+        load = (async () => {
+          if (source.animation) {
+            const decoder = imageDecoder(new Uint8Array(await source.imageBlob!.arrayBuffer()));
+            await decoder.tracks.ready;
+            if (this.disposed) { decoder.close(); return; }
+            this.animations.set(source.fileId, { decoder, frames: new Map(), pending: null });
+          }
+        })().then(() => createImageBitmap(source.imageBlob!, { premultiplyAlpha: 'none' })).then((bitmap) => {
+          try {
+            if (this.disposed) return;
+            const gl = this.gl;
+            const texture = gl.createTexture();
+            if (!texture) throw new Error('Unable to allocate image texture');
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+            this.images.set(source.fileId, { texture, width: bitmap.width, height: bitmap.height, ptsSec: 0 });
+          } finally { bitmap.close(); }
+        });
+        this.imageLoads.set(source.fileId, load);
+      }
+      return load;
+    }));
+  }
 
   constructor(private readonly gl: WebGL2RenderingContext) {
     this.sceneRT = createRenderTarget(gl, 1, 1);
@@ -144,7 +219,10 @@ export class Compositor {
       .sort((a, b) => (trackZ.get(a.trackId) ?? 0) - (trackZ.get(b.trackId) ?? 0) || a.timelineStart - b.timelineStart);
 
     for (const clip of active) {
-      const frame = frameAt(clip);
+      const source = graph.sources.find((s) => s.fileId === clip.sourceId);
+      const frame = source?.animation
+        ? this.animations.get(source.fileId)?.frames.get(animationFrame(source.animation.starts, clip.inPoint + playheadSec - clip.timelineStart)) ?? null
+        : this.images.get(clip.sourceId) ?? frameAt(clip);
       if (!frame) continue;
       this.renderClip(clip, frame, W, H);
     }
@@ -179,8 +257,10 @@ export class Compositor {
     const cu = this.clipProg.uniforms;
 
     // Fit-scale baseline × user scale.
-    const fit = Math.min(W / frame.width, H / frame.height) * clip.scale;
     const rot = (clip.rotationDeg * Math.PI) / 180;
+    const boundW = Math.abs(Math.cos(rot)) * frame.width + Math.abs(Math.sin(rot)) * frame.height;
+    const boundH = Math.abs(Math.sin(rot)) * frame.width + Math.abs(Math.cos(rot)) * frame.height;
+    const fit = Math.min(W / boundW, H / boundH) * clip.scale;
     // M = T(canvasCenter + offset) · R(rot) · S(fit) · T(-srcW/2, -srcH/2)
     // Composed column-major via glutil.mat3 helpers would need two multiplies;
     // build directly (2D affine, y-down pixel space):
@@ -255,6 +335,11 @@ export class Compositor {
     if (this.disposed) return;
     this.disposed = true;
     const gl = this.gl;
+    for (const frame of this.images.values()) gl.deleteTexture(frame.texture);
+    for (const state of this.animations.values()) { state.decoder.close(); for (const frame of state.frames.values()) gl.deleteTexture(frame.texture); }
+    this.animations.clear();
+    this.images.clear();
+    this.imageLoads.clear();
     deleteRenderTarget(gl, this.sceneRT);
     deleteRenderTarget(gl, this.pingA);
     deleteRenderTarget(gl, this.pingB);

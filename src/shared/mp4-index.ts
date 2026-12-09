@@ -180,6 +180,8 @@ export async function indexMp4File(
 
     tracks.push({
       trackIdx: i,
+      rotationDeg: t.rotationDeg,
+      presentationStartSec: t.presentationStartSec,
       kind: t.kind,
       codecString,
       description: t.description,

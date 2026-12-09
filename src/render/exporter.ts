@@ -58,7 +58,7 @@ export interface ExportDeps {
   fps: number;
   width: number;
   height: number;
-  getVideoDecoder(sourceId: string): SourceVideoDecoder | null;
+  getVideoDecoder(clipId: string): SourceVideoDecoder | null;
   ensureVideoDecoder(clip: ClipModel): SourceVideoDecoder | null;
   /** Request a sample range; the batch is delivered to `onBatch` (reqId-routed). */
   requestData(sourceId: string, trackIdx: number, first: number, count: number, onBatch: (b: DemuxBatch) => void): void;
@@ -89,6 +89,7 @@ export class Exporter {
 
   constructor(private readonly deps: ExportDeps) {}
 
+  get isCancelled(): boolean { return this.cancelled; }
   cancel(): void { this.cancelled = true; }
 
   async run(
@@ -110,7 +111,8 @@ export class Exporter {
         if (fsw) await fsw.write({ type: 'write', data: chunk.data, position: chunk.position });
         else memChunks.push(chunk.data.slice());
       },
-      close: async (): Promise<void> => { await fsw?.close(); },
+      // The muxer also closes its target on cancellation. Commit only after finalize succeeds.
+      close: async (): Promise<void> => {},
       abort: async (): Promise<void> => { try { await fsw?.abort?.(); } catch { /* noop */ } },
     });
 
@@ -125,22 +127,26 @@ export class Exporter {
 
     // ── Export canvas + compositor (dedicated GL context) ───────────────────
     const expCanvas = new OffscreenCanvas(width, height);
-    const comp = makeCompositor(expCanvas);
-
-    const videoSource = new CanvasSource(expCanvas, {
-      codec: videoCodec,
-      bitrate: Math.round(width * height * fps * 0.1),
-      keyFrameInterval: 2,
-    });
-    // NOTE: mediabunny validates `quality` as a Quality-class instance; a plain
-    // positive-integer `bitrate` is the portable spelling for both validators.
-    this.audioSourceRef = new AudioSampleSource({ codec: audioCodec, bitrate: 192_000 });
-
-    output.addVideoTrack(videoSource);
-    output.addAudioTrack(this.audioSourceRef);
-    await output.start();
-
+    let comp: Compositor | null = null;
     try {
+      comp = makeCompositor(expCanvas);
+      comp.resize(width, height);
+      await comp.prepareImages(graph);
+
+      const videoSource = new CanvasSource(expCanvas, {
+        codec: videoCodec,
+        bitrate: Math.round(width * height * fps * 0.1),
+        keyFrameInterval: 2,
+      });
+      // NOTE: mediabunny validates `quality` as a Quality-class instance; a plain
+      // positive-integer `bitrate` is the portable spelling for both validators.
+      this.audioSourceRef = new AudioSampleSource({ codec: audioCodec, bitrate: 192_000 });
+
+      output.addVideoTrack(videoSource);
+      if (graph.clips.some((c) => c.kind === 'audio')) output.addAudioTrack(this.audioSourceRef);
+      if (this.cancelled) throw new Error('export cancelled');
+      await output.start();
+
       const duration = this.timelineDuration();
       const totalFrames = Math.max(1, Math.ceil(duration * fps));
       let lastProgress = -1;
@@ -153,13 +159,14 @@ export class Exporter {
 
         // Video: make sure every active clip has its frame at t decoded.
         for (const need of this.activeVideoNeeds(t)) {
-          const dec = this.deps.getVideoDecoder(need.sourceId) ?? this.deps.ensureVideoDecoder(need.clip);
+          const dec = this.deps.getVideoDecoder(need.clip.id) ?? this.deps.ensureVideoDecoder(need.clip);
           if (!dec) continue;
           await this.prepareFrame(dec, need.localTime);
         }
 
+        await comp.prepareAnimationFrames(graph, t);
         comp.render(graph, t, (clip) => {
-          const dec = this.deps.getVideoDecoder(clip.sourceId);
+          const dec = this.deps.getVideoDecoder(clip.id);
           if (!dec) return null;
           return dec.frameAt(clip.inPoint + (t - clip.timelineStart));
         });
@@ -179,11 +186,15 @@ export class Exporter {
       if (this.cancelled) throw new Error('export cancelled');
 
       await output.finalize();
+      if (this.cancelled) throw new Error('export cancelled');
+      await fsw?.close();
       this.deps.postProgress(1, 'finalizing');
     } catch (err) {
       try { await output.cancel(); } catch { /* noop */ }
-      if (!handle && onMemory) onMemory(concat(memChunks));
+      try { await fsw?.abort?.(); } catch { /* already closed */ }
       throw err;
+    } finally {
+      comp?.dispose();
     }
 
     if (!handle && onMemory) onMemory(concat(memChunks));
@@ -368,6 +379,7 @@ export class Exporter {
       await new Promise((r) => setTimeout(r, 4));
       dec.setTarget(localTime + 0.1);
     }
+    throw new Error(`Could not decode video frame at ${localTime.toFixed(2)}s. Check the source codec.`);
   }
 
   private activeVideoNeeds(t: number): Array<{ sourceId: string; clip: ClipModel; localTime: number }> {

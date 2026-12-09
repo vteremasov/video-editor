@@ -3,35 +3,49 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%23c6b5ff%27/%3E%3Ctext x=%278%27 y=%2725%27 font-size=%2728%27 fill=%27%23241a3e%27%3Ev%3C/text%3E%3C/svg%3E" />
     <title>VEd — Multi-Track Video Editor</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <header id="topbar">
-      <h1>VEd <span class="phase">Multi-Track Editor</span></h1>
-      <div id="status">Idle — no media loaded (demo timeline: 60s)</div>
-      <button id="open-btn" type="button">Open Media…</button>
-      <button id="export-btn" type="button" title="Render offline and write to disk">Export…</button>
+      <h1><span class="brand-mark">v</span> VEd <span class="phase">STUDIO</span></h1>
+      <span class="project-name">Untitled project <span class="project-dot"></span></span>
+      <span class="toolbar-space"></span>
+      <button id="load-project" type="button">Open project</button>
+      <button id="save-project" type="button">Save project</button>
+      <button id="open-btn" type="button">＋ Import media</button>
+      <button id="export-btn" class="primary" type="button" disabled>Export video ↗</button>
     </header>
-
+    <div id="recovery-notice" hidden role="status">A previous project is available on this device. <button id="recover-btn" type="button">Restore project</button><button id="discard-recovery" type="button">Start fresh</button></div>
     <div id="main-row">
-      <div id="stage-wrap">
-        <!-- Control is transferred to the Render Worker at boot; this element
-             is only a display surface afterwards. -->
-        <canvas id="viewport"></canvas>
-        <!-- CropOverlay appends its handles here -->
-      </div>
+      <aside id="media-panel">
+        <div class="panel-heading">Project media <span id="media-count">0</span></div>
+        <label class="import-placement">Import placement<select id="import-placement"><option value="append">Append to sequence</option><option value="overlay">Overlay on new tracks</option></select></label>
+        <div id="media-list"><p class="muted">Your imported files will appear here.</p></div>
+        <button id="library-import" class="import-zone" type="button"><span>＋</span> Add your media<small>MP4, MOV, M4A & WebP</small></button>
+        <div class="library-bottom"><span class="eyebrow">A LITTLE HELP</span><p>Drag clip edges to trim.<br>Select a clip to make it yours.</p><div><kbd>Space</kbd> Play / pause</div><div><kbd>S</kbd> Split clip</div><div><kbd>Del</kbd> Delete clip</div></div>
+      </aside>
+      <main id="preview-panel">
+        <div class="panel-heading">Preview <span id="preview-detail">No media selected</span></div>
+        <div id="stage-wrap">
+          <canvas id="viewport" aria-label="Video preview"></canvas>
+          <div id="empty-stage"><div class="empty-icon">▻</div><span class="eyebrow">YOUR NEXT STORY STARTS HERE</span><h2>A blank canvas.<br>Endless possibilities.</h2><p>Drop your media here and bring it together.</p><button id="empty-import" class="primary" type="button">＋ Import media</button><button id="demo-btn" class="text-button" type="button">Try a sample project →</button><small>MP4 · MOV · M4A · WebP images</small></div>
+        </div>
+        <div class="preview-caption"><span>Preview canvas</span><span id="project-summary">Ready when you are</span></div>
+      </main>
       <aside id="inspector"></aside>
     </div>
 
     <section id="timeline">
-      <div id="timeline-toolbar">
+      <div id="timeline-toolbar"><strong class="timeline-title">Timeline</strong><button id="undo-btn" type="button" title="Undo (Ctrl/Cmd+Z)">Undo</button><button id="redo-btn" type="button" title="Redo (Ctrl/Cmd+Shift+Z)">Redo</button>
         <button id="tl-add-video" type="button" title="Add an empty video track">+ Video</button>
         <button id="tl-add-audio" type="button" title="Add an empty audio track">+ Audio</button>
         <span class="tb-sep"></span>
-        <button id="tl-split" type="button" title="Split selected clip at the playhead (or double-click a clip)">✂ Split</button>
-        <button id="tl-delete" type="button" title="Delete selected clip (Del)">🗑 Delete</button>
-        <span class="tb-sep"></span>
+        <button id="tl-split" type="button" title="Split selected clip at the playhead (or double-click a clip)">Split <kbd>S</kbd></button>
+        <button id="tl-delete" type="button" title="Delete selected clip (Del)">Delete</button>
+        <button id="duplicate-btn" type="button">Duplicate</button><button id="unlink-btn" type="button">Unlink A/V</button><span class="toolbar-space"></span>
+        <button id="tl-fit" type="button" title="Fit project to timeline">Fit</button>
         <button id="tl-zoom-out" type="button" title="Zoom out (Ctrl+wheel on timeline)">−</button>
         <span id="zoom-label">40 px/s</span>
         <button id="tl-zoom-in" type="button" title="Zoom in (Ctrl+wheel on timeline)">+</button>
@@ -43,12 +57,22 @@
       <button id="play-btn" type="button">▶ Play</button>
       <span id="time-label">00:00.0 / 00:00.0</span>
       <input id="scrubber" type="range" min="0" max="1000" value="0" step="1" aria-label="Scrub timeline" />
-      <div id="telemetry">
+      <div id="telemetry" title="Playback performance">
         <span id="main-fps">UI -- fps</span>
         <span id="worker-fps">Render -- fps</span>
         <span id="stall-count">Stalls: 0</span>
       </div>
     </footer>
+
+    <div id="statusbar"><div id="status" role="status" aria-live="polite">Ready — import media to get started.</div><span id="save-status" role="status">Autosave ready</span></div>
+
+    <dialog id="export-dialog" aria-labelledby="export-title">
+      <h2 id="export-title">Export video</h2><p>Render your timeline as an MP4 file.</p>
+      <label>Resolution<select id="export-resolution"><option value="source">Source resolution</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option></select></label>
+      <label>Frame rate<select id="export-fps"><option>24</option><option>25</option><option selected>30</option><option>50</option><option>60</option></select></label>
+      <progress id="export-progress" max="1" value="0" hidden></progress><p id="export-detail" role="status"></p>
+      <div class="dialog-actions"><button id="export-close" type="button">Close</button><button id="export-cancel" type="button" hidden>Cancel export</button><button id="export-confirm" class="primary" type="button">Choose file & export</button></div>
+    </dialog>
 
     <!-- Cross-origin isolation for static hosting: GitHub Pages cannot send
          COOP/COEP headers, so a same-origin service worker injects them and

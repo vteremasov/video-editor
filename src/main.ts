@@ -21,10 +21,11 @@ import { pickMediaFile } from './ui/filePicker';
 import { EditorStore } from './ui/store';
 import { TimelineView } from './ui/timeline';
 import { InspectorView } from './ui/inspector';
+import { setupProjects } from './ui/projects';
 import { CropOverlay } from './ui/cropOverlay';
 
-/** Phase-1 demo timeline: lets you exercise play/pause/seek before media loads. */
-const DEMO_DURATION_SEC = 60;
+/** An empty project has no playable duration. */
+const EMPTY_DURATION_SEC = 0;
 
 // ── DOM references ──────────────────────────────────────────────────────────
 function $(id: string): HTMLElement {
@@ -72,7 +73,7 @@ if (!crossOriginIsolated) {
 
 // ── SharedArrayBuffer control plane + workers ───────────────────────────────
 const { sab, ctrl } = createStateBridge();
-ctrl.duration = DEMO_DURATION_SEC;
+ctrl.duration = EMPTY_DURATION_SEC;
 
 /** Audio ring-buffer SAB: Render Worker produces PCM, AudioWorklet consumes. */
 const audioSab = createAudioSab();
@@ -151,7 +152,12 @@ function scheduleSyncGraph(): void {
     renderWorker.postMessage({ type: 'graph', graph } satisfies ToRenderMessage);
     ctrl.duration = store.clips.length > 0
       ? Math.max(store.timelineDuration(), 0.1)
-      : DEMO_DURATION_SEC;
+      : EMPTY_DURATION_SEC;
+    if (!store.clips.length) {
+      ctrl.setState(PlaybackState.Paused);
+      Atomics.store(ctrl.i32, C_AUDIO_ACTIVE, 0);
+      seekTo(0);
+    } else if (ctrl.playhead > ctrl.duration) seekTo(ctrl.duration);
   });
 }
 store.onChange(scheduleSyncGraph);
@@ -165,12 +171,25 @@ renderWorker.onmessage = (e: MessageEvent<FromRenderMessage>): void => {
       statusEl.textContent = `Render error: ${msg.message}`;
       break;
     case 'export-progress':
+      ($('export-progress') as HTMLProgressElement).value = msg.fraction;
+      $('export-detail').textContent = `${Math.round(msg.fraction * 100)}% · ${msg.stage}`;
       statusEl.textContent = `Exporting… ${Math.round(msg.fraction * 100)}% (${msg.stage})`;
       break;
     case 'export-done':
+      finishExport('Export complete.');
+      exporting = false;
+      refreshWorkspace();
       statusEl.textContent = `Export complete — ${formatBytes(msg.bytesWritten)} written to disk.`;
       break;
+    case 'export-cancelled':
+      finishExport('Export cancelled.');
+      statusEl.textContent = 'Export cancelled.';
+      memoryExportReject?.(new Error('Export cancelled')); memoryExportResolve = null; memoryExportReject = null;
+      break;
     case 'export-error':
+      finishExport(`Export failed: ${msg.message}`);
+      exporting = false;
+      refreshWorkspace();
       console.error('[render-worker] export:', msg.message);
       statusEl.textContent = `Export failed: ${msg.message}`;
       memoryExportReject?.(new Error(msg.message));
@@ -194,12 +213,14 @@ demuxWorker.onmessage = (e: MessageEvent<FromDemuxMessage>): void => {
       statusEl.textContent = `Indexing… ${Math.round(msg.fraction * 100)}%`;
       break;
     case 'indexed':
-      store.addSource(msg.info); // auto-creates tracks + full-length clips → graph sync
+      if (pendingImports.has(msg.fileId)) { pendingImports.get(msg.fileId)!.resolve(msg.info); pendingImports.delete(msg.fileId); break; }
+      store.addSource(msg.info, 'overlay'); // auto-creates tracks + full-length clips → graph sync
       statusEl.textContent = describeSource(msg.info);
       break;
     case 'error':
+      if (msg.fileId && pendingImports.has(msg.fileId)) { pendingImports.get(msg.fileId)!.reject(new Error(msg.message)); pendingImports.delete(msg.fileId); }
       console.error('[demux-worker]', msg.message);
-      statusEl.textContent = `Demux error: ${msg.message}`;
+      statusEl.textContent = `Could not import media: ${msg.message}`;
       break;
   }
 };
@@ -252,13 +273,20 @@ store.onChange(syncMixerState);
 syncMixerState();
 
 // ── Transport controls (Atomics writes only) ────────────────────────────────
+let playPending = false;
 function togglePlay(): void {
+  if (!store.clips.length || playPending) return;
   if (ctrl.state === PlaybackState.Playing) {
     ctrl.setState(PlaybackState.Paused);
     Atomics.store(ctrl.i32, C_AUDIO_ACTIVE, 0);
   } else {
+    playPending = true;
     void ensureAudioGraph().then(() => {
-      setAudioAnchor(ctrl.playhead);
+      playPending = false;
+      if (!store.clips.length) return;
+      const start = ctrl.playhead >= ctrl.duration - 0.02 ? 0 : ctrl.playhead;
+      if (start === 0) ctrl.requestSeek(0);
+      setAudioAnchor(start);
       ctrl.setState(PlaybackState.Playing);
       ctrl.noteTransportChanged();
     });
@@ -269,6 +297,7 @@ function togglePlay(): void {
 
 /** Seek wrapper: re-anchor the audio clock when scrubbing during playback. */
 function seekTo(tSec: number): void {
+  tSec = Math.max(0, Math.min(ctrl.duration, tSec));
   ctrl.requestSeek(tSec);
   if (ctrl.state === PlaybackState.Playing && audioCtx) setAudioAnchor(tSec);
 }
@@ -280,7 +309,11 @@ window.addEventListener('keydown', (e: KeyboardEvent): void => {
   const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
   if (typing) return;
 
-  if (e.code === 'Space') {
+  if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') {
+    e.preventDefault(); if (e.shiftKey) store.redo(); else store.undo();
+  } else if ((e.ctrlKey || e.metaKey) && e.code === 'KeyY') {
+    e.preventDefault(); store.redo();
+  } else if (e.code === 'Space') {
     e.preventDefault();
     togglePlay();
   } else if (e.code === 'Delete' || e.code === 'Backspace') {
@@ -309,9 +342,7 @@ scrubber.addEventListener('input', (): void => {
 openBtn.addEventListener('click', (): void => {
   void (async () => {
     const file = await pickMediaFile();
-    if (!file) return; // user cancelled
-    statusEl.textContent = `Opening ${file.name} (${formatBytes(file.size)})…`;
-    demuxWorker.postMessage({ type: 'open-file', fileId: crypto.randomUUID(), file });
+    if (file) importFile(file);
   })();
 });
 
@@ -416,41 +447,61 @@ function describeSource(info: { name: string; sizeBytes: number; durationSec: nu
 }
 
 // ── Export (Phase 5) ────────────────────────────────────────────────────────
+let exporting = false;
 let memoryExportResolve: ((bytes: Uint8Array) => void) | null = null;
 let memoryExportReject: ((err: Error) => void) | null = null;
 
-/** Native resolution of the first video source, capped at 1920 wide. */
+/** Native display resolution of the first video source, respecting rotation. */
 function exportDimensions(): { width: number; height: number } {
   for (const src of store.sources.values()) {
     const v = src.tracks.find((t) => t.kind === 'video');
     if (v && v.width > 0) {
-      const scale = Math.min(1, 1920 / v.width);
-      return { width: Math.round(v.width * scale), height: Math.round(v.height * scale) };
+      const rotated = Math.abs(v.rotationDeg ?? 0) % 180 === 90;
+      const width = rotated ? v.height : v.width, height = rotated ? v.width : v.height;
+      return { width: Math.max(2, Math.round(width / 2) * 2), height: Math.max(2, Math.round(height / 2) * 2) };
     }
   }
   return { width: 1280, height: 720 };
 }
 
-exportBtn.addEventListener('click', (): void => {
+const exportDialog = $('export-dialog') as HTMLDialogElement;
+exportBtn.addEventListener('click', () => { if (store.clips.length) exportDialog.showModal(); });
+function pausePlayback(): void { ctrl.setState(PlaybackState.Paused); ctrl.noteTransportChanged(); Atomics.store(ctrl.i32, C_AUDIO_ACTIVE, 0); }
+function finishExport(message: string): void {
+  exporting = false;
+  $('export-detail').textContent = message;
+  $('export-cancel').hidden = true; $('export-confirm').hidden = false;
+  for (const id of ['export-resolution', 'export-fps']) ($(id) as HTMLSelectElement).disabled = false;
+  refreshWorkspace();
+}
+$('export-close').addEventListener('click', () => exportDialog.close());
+$('export-cancel').addEventListener('click', () => {
+  renderWorker.postMessage({ type: 'export-cancel' } satisfies ToRenderMessage);
+  $('export-detail').textContent = 'Cancelling…';
+});
+$('export-confirm').addEventListener('click', () => {
   void (async () => {
-    if (store.clips.length === 0) {
-      statusEl.textContent = 'Nothing to export — add media first.';
-      return;
-    }
-    const w = window as unknown as { showSaveFilePicker?: (o: unknown) => Promise<unknown> };
-    if (!w.showSaveFilePicker) {
-      statusEl.textContent = 'Export requires Chrome (File System Access API).';
-      return;
-    }
+    if (exporting || !store.clips.length) return;
+    const w = window as unknown as { showSaveFilePicker?: (options: unknown) => Promise<unknown> };
+    if (!w.showSaveFilePicker) { $('export-detail').textContent = 'Use desktop Chrome to save your export.'; return; }
+    exporting = true; refreshWorkspace();
     try {
-      const handle = await w.showSaveFilePicker({
-        suggestedName: 'export.mp4',
-        types: [{ description: 'MP4 video', accept: { 'video/mp4': ['.mp4'] } }],
-      });
-      const { width, height } = exportDimensions();
-      statusEl.textContent = 'Exporting…';
-      renderWorker.postMessage({ type: 'export-start', handle, fps: 30, width, height } satisfies ToRenderMessage);
-    } catch { /* user cancelled the save dialog */ }
+      const handle = await w.showSaveFilePicker({ suggestedName: 'export.mp4', types: [{ description: 'MP4 video', accept: { 'video/mp4': ['.mp4'] } }] });
+      const source = exportDimensions();
+      const resolution = ($('export-resolution') as HTMLSelectElement).value;
+      const scale = resolution === 'source' ? 1 : Number(resolution) / Math.min(source.width, source.height);
+      const width = Math.max(2, Math.round(source.width * scale / 2) * 2);
+      const height = Math.max(2, Math.round(source.height * scale / 2) * 2);
+      const fps = Number(($('export-fps') as HTMLSelectElement).value);
+      pausePlayback();
+      $('export-progress').hidden = false; ($('export-progress') as HTMLProgressElement).value = 0;
+      $('export-cancel').hidden = false; $('export-confirm').hidden = true;
+      for (const id of ['export-resolution', 'export-fps']) ($(id) as HTMLSelectElement).disabled = true;
+      $('export-detail').textContent = `${width} × ${height} · ${fps} fps`;
+      renderWorker.postMessage({ type: 'export-start', handle, fps, width, height } satisfies ToRenderMessage);
+    } catch (error) {
+      finishExport(error instanceof DOMException && error.name === 'AbortError' ? 'Choose a file when you’re ready.' : `Export failed: ${String(error)}`);
+    }
   })();
 });
 
@@ -465,11 +516,99 @@ if (new URLSearchParams(location.search).has('e2e')) {
       demuxWorker.postMessage({ type: 'open-file', fileId: crypto.randomUUID(), file });
     },
     /** Memory-mode export (no save dialog): resolves with the muxed bytes. */
-    exportToMemory: (): Promise<Uint8Array> => new Promise((resolve, reject) => {
+    cancelExport: () => renderWorker.postMessage({ type: 'export-cancel' }),
+    exportToMemory: (options?: { width?: number; height?: number; fps?: number }): Promise<Uint8Array> => new Promise((resolve, reject) => {
+      if (exporting) { reject(new Error('Export already running')); return; }
+      exporting = true;
       memoryExportResolve = resolve;
       memoryExportReject = reject;
       const { width, height } = exportDimensions();
-      renderWorker.postMessage({ type: 'export-start', handle: null, fps: 30, width, height } satisfies ToRenderMessage);
+      renderWorker.postMessage({ type: 'export-start', handle: null, fps: options?.fps ?? 30, width: options?.width ?? width, height: options?.height ?? height } satisfies ToRenderMessage);
     }),
   };
 }
+
+
+const pendingImports = new Map<string, { resolve: (info: import('./shared/source-info').SourceInfo) => void; reject: (error: Error) => void }>();
+function indexFile(fileId: string, file: File): Promise<import('./shared/source-info').SourceInfo> {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => { pendingImports.delete(fileId); reject(new Error(`Import timed out: ${file.name}`)); }, 60_000);
+    pendingImports.set(fileId, { resolve: (info) => { clearTimeout(timeout); resolve(info); }, reject: (error) => { clearTimeout(timeout); reject(error); } });
+    demuxWorker.postMessage({ type: 'open-file', fileId, file });
+  });
+}
+let importQueue = Promise.resolve();
+function importFile(file: File): void {
+  const placement = ($('import-placement') as HTMLSelectElement).value as 'append' | 'overlay';
+  importQueue = importQueue.then(async () => {
+    statusEl.textContent = `Opening ${file.name} (${formatBytes(file.size)})…`;
+    const info = await indexFile(crypto.randomUUID(), file);
+    store.addSource(info, placement); statusEl.textContent = describeSource(info);
+  }).catch((error) => { statusEl.textContent = `Could not import: ${String(error)}`; });
+}
+setupProjects(store, async (id, file) => { await indexFile(id, file); }, pausePlayback);
+$('undo-btn').addEventListener('click', () => store.undo());
+$('redo-btn').addEventListener('click', () => store.redo());
+$('duplicate-btn').addEventListener('click', () => { if (store.selectedClipId) store.duplicateClip(store.selectedClipId); });
+$('unlink-btn').addEventListener('click', () => { if (store.selectedClipId) store.unlinkClip(store.selectedClipId); });
+// One pointer or keyboard slider gesture is one undo step.
+document.addEventListener('pointerdown', (event) => { if ((event.target as HTMLElement).matches('input[type="range"]:not(#scrubber), .crop-rect, .crop-handle')) store.beginEdit(); });
+window.addEventListener('pointerup', () => store.endEdit());
+window.addEventListener('pointercancel', () => store.endEdit());
+document.addEventListener('keydown', (event) => { if ((event.target as HTMLElement).matches('input[type="range"]:not(#scrubber)')) store.beginEdit(); });
+document.addEventListener('keyup', () => store.endEdit());
+document.addEventListener('focusout', () => store.endEdit());
+
+for (const id of ['empty-import', 'library-import']) $(id).addEventListener('click', () => openBtn.click());
+$('demo-btn').addEventListener('click', async () => {
+  const button = $('demo-btn') as HTMLButtonElement;
+  button.disabled = true;
+  try {
+    const response = await fetch(`${import.meta.env.BASE_URL}media/test-vp9-opus.mp4`);
+    if (!response.ok) throw new Error('Sample could not be loaded');
+    importFile(new File([await response.blob()], 'Sample project.mp4', { type: 'video/mp4' }));
+  } catch (err) { statusEl.textContent = String(err); }
+  finally { button.disabled = false; }
+});
+window.addEventListener('dragover', (event) => { event.preventDefault(); stageWrap.classList.add('drag-over'); });
+window.addEventListener('dragleave', (event) => { if (!event.relatedTarget) stageWrap.classList.remove('drag-over'); });
+window.addEventListener('drop', (event) => {
+  event.preventDefault(); stageWrap.classList.remove('drag-over');
+  for (const file of event.dataTransfer?.files ?? []) importFile(file);
+});
+function refreshWorkspace(): void {
+  const hasClips = store.clips.length > 0;
+  $('empty-stage').hidden = hasClips;
+  playBtn.disabled = !hasClips;
+  scrubber.disabled = !hasClips;
+  exportBtn.disabled = !hasClips;
+  exportBtn.textContent = exporting ? 'Export progress…' : 'Export video ↗';
+  ($('undo-btn') as HTMLButtonElement).disabled = !store.canUndo;
+  ($('redo-btn') as HTMLButtonElement).disabled = !store.canRedo;
+  ($('duplicate-btn') as HTMLButtonElement).disabled = !store.selectedClipId;
+  ($('unlink-btn') as HTMLButtonElement).disabled = !store.clipById(store.selectedClipId)?.linkId;
+  ($('tl-split') as HTMLButtonElement).disabled = !store.selectedClipId;
+  ($('tl-delete') as HTMLButtonElement).disabled = !store.selectedClipId;
+  $('media-count').textContent = String(store.sources.size);
+  $('project-summary').textContent = hasClips ? `${store.clips.length} clips · ${formatTime(store.timelineDuration())}` : 'Ready when you are';
+  $('preview-detail').textContent = hasClips ? 'Fit to canvas' : 'No media selected';
+  const list = $('media-list');
+  list.replaceChildren();
+  for (const source of store.sources.values()) {
+    const button = document.createElement('button'); button.className = 'media-item';
+    const symbol = document.createElement('span'); symbol.className = 'media-symbol'; symbol.textContent = source.imageBlob ? '▧' : '▷';
+    const info = document.createElement('span'); info.className = 'media-info';
+    const name = document.createElement('strong'); name.textContent = source.name; button.title = source.name;
+    const details = document.createElement('small'); details.textContent = `${source.animation ? 'Animated WebP · ' : source.imageBlob ? 'Still image · ' : ''}${formatTime(source.durationSec)} · ${formatBytes(source.sizeBytes)}`;
+    info.append(name, details); button.append(symbol, info);
+    button.title = `${source.name} — select clip, or add it again if removed`;
+    button.addEventListener('click', () => {
+      const clip = store.clips.find((c) => c.sourceId === source.fileId);
+      if (clip) { store.select(clip.id); seekTo(clip.timelineStart); }
+      else { store.addSource(source); }
+    });
+    list.append(button);
+  }
+}
+store.onChange((kind) => { if (kind !== 'props') refreshWorkspace(); });
+refreshWorkspace();

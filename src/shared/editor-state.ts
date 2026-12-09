@@ -21,6 +21,8 @@ export interface EffectInstance {
 }
 
 export interface ClipModel {
+  /** Members are moved, trimmed, split and deleted together. */
+  linkId?: string;
   id: string;
   sourceId: string;
   /** Which media track inside the source this clip plays (index into SourceInfo.tracks). */
@@ -96,10 +98,10 @@ export function makeEffect(shaderId: EffectShaderId): EffectInstance {
 
 let clipSeq = 0;
 export function newClipId(): string {
-  return `clip-${++clipSeq}-${Date.now().toString(36)}`;
+  return `clip-${++clipSeq}-${crypto.randomUUID()}`;
 }
 
 let trackSeq = 0;
 export function newTrackId(kind: 'video' | 'audio'): string {
-  return `${kind}-track-${++trackSeq}`;
+  return `${kind}-track-${++trackSeq}-${crypto.randomUUID()}`;
 }

@@ -23,7 +23,7 @@ export interface TimelineHooks {
   getPlayhead(): number;
 }
 
-const LANE_H = 44;
+const LANE_H = 58;
 const RULER_H = 24;
 const MIN_PPS = 4;
 const MAX_PPS = 400;
@@ -45,6 +45,7 @@ interface DragState {
 
 export class TimelineView {
   private pps = 40;
+  private lastPlayhead = -1;
   private interacting = 0;
 
   private headersEl!: HTMLDivElement;
@@ -68,7 +69,11 @@ export class TimelineView {
     this.wirePointer();
     this.wireScrollSync();
     store.onChange((kind) => {
-      if (kind === 'props') return; // timeline geometry unaffected by prop tweaks
+      if (kind === 'selection') {
+        this.lanesEl.querySelectorAll<HTMLElement>('.clip-block').forEach((el) => el.classList.toggle('selected', el.dataset.clipId === store.selectedClipId));
+        return;
+      }
+      if (kind === 'props') { this.syncTrackControls(); return; } // timeline geometry unaffected by prop tweaks
       this.refresh();
     });
     this.refresh();
@@ -105,6 +110,7 @@ export class TimelineView {
     on('tl-add-audio', () => { this.store.addTrack('audio'); });
     on('tl-split', () => this.splitSelected());
     on('tl-delete', () => this.deleteSelected());
+    on('tl-fit', () => this.setZoom((this.scrollEl.clientWidth - 40) / Math.max(1, this.store.timelineDuration())));
     on('tl-zoom-out', () => this.setZoom(this.pps / 1.4));
     on('tl-zoom-in', () => this.setZoom(this.pps * 1.4));
 
@@ -139,6 +145,7 @@ export class TimelineView {
     this.root.addEventListener('pointerdown', (e: PointerEvent) => this.onPointerDown(e));
     window.addEventListener('pointermove', (e: PointerEvent) => this.onPointerMove(e));
     window.addEventListener('pointerup', (e: PointerEvent) => this.onPointerUp(e));
+    window.addEventListener('pointercancel', () => { this.drag = null; this.interacting = 0; this.refresh(); });
     this.root.addEventListener('dblclick', (e: MouseEvent) => {
       const block = (e.target as HTMLElement).closest('.clip-block') as HTMLElement | null;
       if (block?.dataset.clipId) {
@@ -148,6 +155,7 @@ export class TimelineView {
   }
 
   private onPointerDown(e: PointerEvent): void {
+    if (e.button !== 0) return;
     const target = e.target as HTMLElement;
 
     // Scrub: ruler or playhead head.
@@ -203,7 +211,7 @@ export class TimelineView {
         const clip = this.store.clipById(d.clipId!);
         if (!clip) break;
         const maxIn = clip.outPoint - 0.05;
-        const newIn = Math.min(Math.max(0, d.origIn + dxSec), maxIn);
+        const newIn = Math.min(Math.max(0, d.origIn - d.origStart, d.origIn + dxSec), maxIn);
         const shift = newIn - d.origIn;
         d.el.style.left = `${Math.max(0, d.origStart + shift) * this.pps}px`;
         d.el.style.width = `${Math.max(4, (d.origOut - newIn) * this.pps)}px`;
@@ -240,7 +248,7 @@ export class TimelineView {
         const clip = this.store.clipById(d.clipId!);
         if (clip) {
           const dxSec = (_e.clientX - d.startX) / this.pps;
-          const newIn = Math.min(Math.max(0, d.origIn + dxSec), clip.outPoint - 0.05);
+          const newIn = Math.min(Math.max(0, d.origIn - d.origStart, d.origIn + dxSec), clip.outPoint - 0.05);
           this.store.trimClipLeft(clip.id, newIn);
         }
         break;
@@ -306,6 +314,7 @@ export class TimelineView {
   }
 
   setZoom(pps: number): void {
+    this.lastPlayhead = -1;
     this.pps = Math.min(MAX_PPS, Math.max(MIN_PPS, pps));
     this.refresh();
   }
@@ -313,6 +322,8 @@ export class TimelineView {
   /** Per-frame playhead mirror from the SAB (transform-only, no layout). */
   updatePlayhead(): void {
     const t = this.hooks.getPlayhead();
+    if (t === this.lastPlayhead) return;
+    this.lastPlayhead = t;
     this.playheadEl.style.transform = `translateX(${(t * this.pps).toFixed(1)}px)`;
     // Keep the playhead in view during playback (unless the user is dragging).
     if (this.interacting > 0) return;
@@ -346,6 +357,17 @@ export class TimelineView {
     return `${track.kind === 'video' ? 'V' : 'A'}${n}`;
   }
 
+  private syncTrackControls(): void {
+    for (const track of this.store.tracks) {
+      const row = this.headersEl.querySelector<HTMLElement>(`[data-track-id="${track.id}"]`);
+      row?.querySelectorAll<HTMLButtonElement>('.tl-ms-btn').forEach((button) => {
+        const active = button.title === 'Mute' ? track.muted : !!track.soloed;
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', String(active));
+      });
+    }
+  }
+
   private renderHeaders(): void {
     this.headersEl.innerHTML = '';
     const spacer = el<HTMLDivElement>('tl-header-spacer');
@@ -366,7 +388,11 @@ export class TimelineView {
         gain.value = String(track.gain);
         gain.className = 'tl-gain';
         gain.title = 'Track gain';
+        gain.setAttribute('aria-label', `${this.trackLabel(track)} gain`);
         gain.addEventListener('pointerdown', () => { this.interacting++; });
+        const finishGain = () => { this.interacting = Math.max(0, this.interacting - 1); };
+        gain.addEventListener('pointerup', finishGain);
+        gain.addEventListener('pointercancel', finishGain);
         gain.addEventListener('input', () => { this.store.setTrackGain(track.id, Number(gain.value)); });
         gain.addEventListener('change', () => { this.interacting = Math.max(0, this.interacting - 1); this.refresh(); });
         row.appendChild(gain);
@@ -375,6 +401,7 @@ export class TimelineView {
         m.textContent = 'M';
         m.classList.toggle('active', track.muted);
         m.title = 'Mute';
+        m.setAttribute('aria-pressed', String(track.muted));
         m.addEventListener('click', () => { this.store.setTrackMuted(track.id, !track.muted); });
         row.appendChild(m);
 
@@ -382,6 +409,7 @@ export class TimelineView {
         s.textContent = 'S';
         s.classList.toggle('active', !!track.soloed);
         s.title = 'Solo';
+        s.setAttribute('aria-pressed', String(!!track.soloed));
         s.addEventListener('click', () => { this.store.toggleTrackSolo(track.id); });
         row.appendChild(s);
       }
@@ -417,6 +445,12 @@ export class TimelineView {
   private buildClipBlock(clip: ClipModel): HTMLElement {
     const block = el<HTMLDivElement>('clip-block');
     block.dataset.clipId = clip.id;
+    block.tabIndex = 0;
+    block.setAttribute('role', 'button');
+    block.setAttribute('aria-label', `Select ${this.store.sources.get(clip.sourceId)?.name ?? clip.kind} clip`);
+    block.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') { event.preventDefault(); this.store.select(clip.id); }
+    });
     block.classList.add(clip.kind === 'video' ? 'clip-video' : 'clip-audio');
     if (clip.id === this.store.selectedClipId) block.classList.add('selected');
 

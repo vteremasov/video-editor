@@ -11,9 +11,16 @@
 import type { TrackModel, ClipModel, SourceInfo, OutputCrop, EffectShaderId } from '../shared/editor-state';
 import { newClipId, newTrackId, makeEffect } from '../shared/editor-state';
 
-export type ChangeKind = 'structure' | 'geometry' | 'props' | 'selection';
+export type ChangeKind = 'structure' | 'geometry' | 'props' | 'selection' | 'history';
 
 const MIN_CLIP_SEC = 0.05;
+export interface EditorSnapshot {
+  sources: SourceInfo[];
+  tracks: TrackModel[];
+  clips: ClipModel[];
+  outputCrop: OutputCrop;
+  selectedClipId: string | null;
+}
 
 export class EditorStore {
   readonly sources = new Map<string, SourceInfo>();
@@ -21,6 +28,48 @@ export class EditorStore {
   clips: ClipModel[] = [];
   outputCrop: OutputCrop = { x: 0, y: 0, w: 1, h: 1 };
   selectedClipId: string | null = null;
+
+  private past: EditorSnapshot[] = [];
+  private future: EditorSnapshot[] = [];
+  private current: EditorSnapshot = this.snapshot();
+  private transaction: EditorSnapshot | null = null;
+  get canUndo(): boolean { return this.past.length > 0; }
+  get canRedo(): boolean { return this.future.length > 0; }
+  snapshot(): EditorSnapshot {
+    return structuredClone({ sources: [...this.sources.values()], tracks: this.tracks,
+      clips: this.clips, outputCrop: this.outputCrop, selectedClipId: this.selectedClipId });
+  }
+  beginEdit(): void { if (!this.transaction) this.transaction = this.snapshot(); }
+  endEdit(): void {
+    if (!this.transaction) return;
+    const before = this.transaction;
+    this.transaction = null;
+    if (JSON.stringify([before.tracks, before.clips, before.outputCrop]) !== JSON.stringify([this.tracks, this.clips, this.outputCrop])) {
+      this.past.push(before); this.past = this.past.slice(-100); this.future = [];
+    }
+    this.current = this.snapshot();
+    this.notify('selection');
+  }
+  undo(): void {
+    this.endEdit();
+    const previous = this.past.pop(); if (!previous) return;
+    this.future.push(this.snapshot()); this.restore(previous);
+  }
+  redo(): void {
+    this.endEdit();
+    const next = this.future.pop(); if (!next) return;
+    this.past.push(this.snapshot()); this.restore(next);
+  }
+  restore(snapshot: EditorSnapshot, resetHistory = false): void {
+    const copy = structuredClone(snapshot);
+    this.sources.clear(); for (const source of copy.sources) this.sources.set(source.fileId, source);
+    this.tracks = copy.tracks; this.clips = copy.clips; this.outputCrop = copy.outputCrop;
+    this.selectedClipId = copy.selectedClipId;
+    this.transaction = null;
+    if (resetHistory) { this.past = []; this.future = []; }
+    this.current = this.snapshot(); this.notify('history');
+  }
+  private notify(kind: ChangeKind): void { for (const fn of this.listeners) fn(kind); }
 
   private listeners = new Set<(kind: ChangeKind) => void>();
 
@@ -30,7 +79,11 @@ export class EditorStore {
   }
 
   private emit(kind: ChangeKind): void {
-    for (const fn of this.listeners) fn(kind);
+    if (kind !== 'selection' && !this.transaction) {
+      this.past.push(this.current); this.past = this.past.slice(-100); this.future = [];
+    }
+    this.current = this.snapshot();
+    this.notify(kind);
   }
 
   // ── Queries ───────────────────────────────────────────────────────────────
@@ -55,7 +108,7 @@ export class EditorStore {
   sourceDuration(clip: ClipModel): number {
     const src = this.sources.get(clip.sourceId);
     const t = src?.tracks.find((tr) => tr.trackIdx === clip.sourceTrackIdx);
-    return t?.durationSec ?? clip.outPoint;
+    return src?.imageBlob && !src.animation ? Math.max(3600, clip.outPoint) : t?.durationSec ?? clip.outPoint;
   }
 
   timelineDuration(): number {
@@ -66,23 +119,29 @@ export class EditorStore {
   // ── Sources ───────────────────────────────────────────────────────────────
 
   /** Register an indexed file and auto-create one track + full-length clip per media track. */
-  addSource(info: SourceInfo): void {
+  addSource(info: SourceInfo, placement: 'append' | 'overlay' = 'append'): void {
+    const start = placement === 'append' ? this.timelineDuration() : 0;
+    const linkId = crypto.randomUUID();
+    const occupied = new Set<string>();
     this.sources.set(info.fileId, info);
     let videoZ = this.tracks.reduce((m, t) => (t.kind === 'video' ? Math.max(m, t.z) : m), 0);
     for (const t of info.tracks) {
       if (t.kind !== 'video' && t.kind !== 'audio') continue;
-      const trackId = newTrackId(t.kind);
-      this.tracks.push({ id: trackId, kind: t.kind, z: t.kind === 'video' ? ++videoZ : 0, gain: 1, muted: false });
+      const existing = placement === 'append' ? this.tracks.find((track) => track.kind === t.kind && !occupied.has(track.id)) : undefined;
+      const trackId = existing?.id ?? newTrackId(t.kind);
+      occupied.add(trackId);
+      if (!existing) this.tracks.push({ id: trackId, kind: t.kind, z: t.kind === 'video' ? ++videoZ : 0, gain: 1, muted: false });
       this.clips.push({
         id: newClipId(),
         sourceId: info.fileId,
         sourceTrackIdx: t.trackIdx,
         kind: t.kind,
         trackId,
-        timelineStart: 0,
-        inPoint: 0,
+        timelineStart: start + (t.presentationStartSec ?? 0),
+        linkId,
+        inPoint: t.presentationStartSec ?? 0,
         outPoint: t.durationSec,
-        x: 0, y: 0, scale: 1, rotationDeg: 0,
+        x: 0, y: 0, scale: 1, rotationDeg: t.rotationDeg ?? 0,
         cropL: 0, cropT: 0, cropR: 0, cropB: 0,
         opacity: 1,
         effects: [],
@@ -92,9 +151,10 @@ export class EditorStore {
   }
 
   removeSource(fileId: string): void {
+    const affectedTracks = new Set(this.clips.filter((c) => c.sourceId === fileId).map((c) => c.trackId));
     this.sources.delete(fileId);
     this.clips = this.clips.filter((c) => c.sourceId !== fileId);
-    this.tracks = this.tracks.filter((t) => this.clipsOnTrack(t.id).length === 0);
+    this.tracks = this.tracks.filter((t) => !affectedTracks.has(t.id) || this.clipsOnTrack(t.id).length > 0);
     if (this.selectedClipId && !this.clipById(this.selectedClipId)) this.selectedClipId = null;
     this.emit('structure');
   }
@@ -166,7 +226,9 @@ export class EditorStore {
   moveClip(clipId: string, timelineStart: number, trackId?: string): void {
     const clip = this.clipById(clipId);
     if (!clip) return;
-    clip.timelineStart = Math.max(0, timelineStart);
+    const members = this.linkedClips(clip);
+    const delta = Math.max(timelineStart - clip.timelineStart, -Math.min(...members.map((c) => c.timelineStart)));
+    for (const member of members) member.timelineStart += delta;
     if (trackId && trackId !== clip.trackId) {
       const target = this.trackById(trackId);
       if (target && target.kind === clip.kind) clip.trackId = trackId;
@@ -178,11 +240,11 @@ export class EditorStore {
   trimClipLeft(clipId: string, newInPoint: number): void {
     const clip = this.clipById(clipId);
     if (!clip) return;
-    const maxIn = clip.outPoint - MIN_CLIP_SEC;
-    const newIn = clamp(newInPoint, 0, maxIn);
-    const delta = newIn - clip.inPoint;
-    clip.inPoint = newIn;
-    clip.timelineStart = Math.max(0, clip.timelineStart + delta);
+    const members = this.linkedClips(clip);
+    const lo = Math.max(...members.map((c) => Math.max(-c.inPoint, -c.timelineStart)));
+    const hi = Math.min(...members.map((c) => c.outPoint - c.inPoint - MIN_CLIP_SEC));
+    const delta = clamp(newInPoint - clip.inPoint, lo, hi);
+    for (const member of members) { member.inPoint += delta; member.timelineStart += delta; }
     this.emit('geometry');
   }
 
@@ -190,9 +252,11 @@ export class EditorStore {
   trimClipRight(clipId: string, newOutPoint: number): void {
     const clip = this.clipById(clipId);
     if (!clip) return;
-    const srcDur = this.sourceDuration(clip);
-    const minOut = clip.inPoint + MIN_CLIP_SEC;
-    clip.outPoint = clamp(newOutPoint, minOut, Math.max(minOut, srcDur));
+    const members = this.linkedClips(clip);
+    const lo = Math.max(...members.map((c) => c.inPoint + MIN_CLIP_SEC - c.outPoint));
+    const hi = Math.min(...members.map((c) => this.sourceDuration(c) - c.outPoint));
+    const delta = clamp(newOutPoint - clip.outPoint, lo, hi);
+    for (const member of members) member.outPoint += delta;
     this.emit('geometry');
   }
 
@@ -204,25 +268,41 @@ export class EditorStore {
     const end = this.clipEndSec(clip);
     if (tSec <= start + MIN_CLIP_SEC || tSec >= end - MIN_CLIP_SEC) return null;
 
-    const splitAtSource = clip.inPoint + (tSec - start);
-    const right: ClipModel = {
-      ...clip,
-      id: newClipId(),
-      timelineStart: tSec,
-      inPoint: splitAtSource,
-      effects: clip.effects.map((e) => ({ ...e, params: { ...e.params } })),
-    };
-    clip.outPoint = clip.inPoint + (tSec - start);
-    this.clips.push(right);
+    const members = this.linkedClips(clip);
+    if (members.some((c) => tSec <= c.timelineStart + MIN_CLIP_SEC || tSec >= this.clipEndSec(c) - MIN_CLIP_SEC)) return null;
+    const linkId = crypto.randomUUID();
+    let selectedRight: ClipModel | null = null;
+    for (const member of members) {
+      const right: ClipModel = { ...structuredClone(member), id: newClipId(), linkId,
+        timelineStart: tSec, inPoint: member.inPoint + tSec - member.timelineStart };
+      member.outPoint = right.inPoint; this.clips.push(right);
+      if (member.id === clip.id) selectedRight = right;
+    }
     this.emit('structure');
-    return right;
+    return selectedRight;
   }
 
+  linkedClips(clip: ClipModel): ClipModel[] {
+    return clip.linkId ? this.clips.filter((c) => c.linkId === clip.linkId) : [clip];
+  }
+  unlinkClip(clipId: string): void {
+    const clip = this.clipById(clipId); if (!clip?.linkId) return;
+    for (const member of this.linkedClips(clip)) delete member.linkId;
+    this.emit('structure');
+  }
+  duplicateClip(clipId: string): void {
+    const clip = this.clipById(clipId); if (!clip) return;
+    const members = this.linkedClips(clip);
+    const linkId = crypto.randomUUID();
+    const duration = Math.max(...members.map((c) => this.clipEndSec(c))) - Math.min(...members.map((c) => c.timelineStart));
+    const copies = members.map((c) => ({ ...structuredClone(c), id: newClipId(), linkId, timelineStart: c.timelineStart + duration }));
+    this.clips.push(...copies); this.selectedClipId = copies[0].id; this.emit('structure');
+  }
   deleteClip(clipId: string): void {
-    const before = this.clips.length;
-    this.clips = this.clips.filter((c) => c.id !== clipId);
-    if (this.clips.length === before) return;
-    if (this.selectedClipId === clipId) this.selectedClipId = null;
+    const clip = this.clipById(clipId); if (!clip) return;
+    const ids = new Set(this.linkedClips(clip).map((c) => c.id));
+    this.clips = this.clips.filter((c) => !ids.has(c.id));
+    if (this.selectedClipId && ids.has(this.selectedClipId)) this.selectedClipId = null;
     this.emit('structure');
   }
 

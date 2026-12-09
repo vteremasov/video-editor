@@ -41,6 +41,8 @@ export interface SampleIndex {
 }
 
 export interface ParsedTrack {
+  presentationStartSec?: number;
+  rotationDeg?: number;
   trackId: number;
   kind: 'video' | 'audio' | 'other';
   /** Sample-entry fourcc, e.g. 'avc1', 'mp4a', 'vp09'. */
@@ -296,11 +298,15 @@ function parseStss(dv: DataView, box: BoxRef): Set<number> | null {
   return set;
 }
 
-function parseCtts(dv: DataView, box: BoxRef): Int32Array | null {
+function parseCtts(dv: DataView, box: BoxRef): Float64Array | null {
   const body = fullBody(dv, box);
   const version = dv.getUint8(box.payloadStart);
   const count = dv.getUint32(body);
-  const out = new Int32Array(count); // expanded per-sample, storage order
+  if (body + 4 + count * 8 > box.payloadEnd) throw new Mp4ParseError('Truncated composition offsets');
+  let samples = 0;
+  for (let i = 0; i < count; i++) samples += dv.getUint32(body + 4 + i * 8);
+  if (samples > 10_000_000) throw new Mp4ParseError('Composition offset table is too large');
+  const out = new Float64Array(samples); // entry_count counts runs, not samples
   let pos = body + 4;
   let w = 0;
   for (let i = 0; i < count; i++, pos += 8) {
@@ -313,8 +319,10 @@ function parseCtts(dv: DataView, box: BoxRef): Int32Array | null {
 
 // ── Track assembly ──────────────────────────────────────────────────────────
 
-function parseTrak(dv: DataView, box: BoxRef): ParsedTrack | null {
+function parseTrak(dv: DataView, box: BoxRef, movieTimescale: number): ParsedTrack | null {
   let trackId = 0;
+  let rotationDeg = 0;
+  let editList: BoxRef | null = null;
   let timescale = 0;
   let mediaDuration = 0;
   let handler = '';
@@ -324,13 +332,17 @@ function parseTrak(dv: DataView, box: BoxRef): ParsedTrack | null {
   let sizes: Uint32Array | null = null;
   let chunkOffsets: Float64Array | null = null;
   let syncSamples: Set<number> | null = null;
-  let ctts: Int32Array | null = null;
+  let ctts: Float64Array | null = null;
 
   for (const child of walkBoxes(dv, box.payloadStart, box.payloadEnd)) {
     if (child.fourcc === 'tkhd') {
       const body = fullBody(dv, child);
       const version = dv.getUint8(child.payloadStart);
       trackId = dv.getUint32(body + (version === 1 ? 16 : 8));
+      const matrix = body + (version === 1 ? 48 : 36);
+      if (matrix + 20 <= child.payloadEnd) rotationDeg = Math.round(Math.atan2(dv.getInt32(matrix + 4), dv.getInt32(matrix)) * 180 / Math.PI);
+    } else if (child.fourcc === 'edts') {
+      editList = [...walkBoxes(dv, child.payloadStart, child.payloadEnd)].find((b) => b.fourcc === 'elst') ?? null;
     } else if (child.fourcc === 'mdia') {
       for (const md of walkBoxes(dv, child.payloadStart, child.payloadEnd)) {
         if (md.fourcc === 'mdhd') {
@@ -367,7 +379,34 @@ function parseTrak(dv: DataView, box: BoxRef): ParsedTrack | null {
     return null; // incomplete sample table — not playable through our pipeline
   }
 
+  if (ctts && ctts.length !== sizes.length) throw new Mp4ParseError('Composition offsets do not match sample count');
   const index = buildIndex(stts, stsc, sizes, chunkOffsets, syncSamples, ctts, timescale);
+  let durationSec = mediaDuration / timescale;
+  let presentationStartSec = 0;
+  if (editList) {
+    if (!movieTimescale) throw new Mp4ParseError('Missing movie timescale for edit list');
+    const version = dv.getUint8(editList.payloadStart);
+    const body = fullBody(dv, editList), count = dv.getUint32(body);
+    let position = body + 4, lead = 0, mediaStart: number | null = null, total = 0;
+    for (let i = 0; i < count; i++) {
+      const size = version === 1 ? 20 : 12;
+      if (position + size > editList.payloadEnd) throw new Mp4ParseError('Truncated edit list');
+      const duration = (version === 1 ? Number(dv.getBigUint64(position)) : dv.getUint32(position)) / movieTimescale;
+      const time = version === 1 ? Number(dv.getBigInt64(position + 8)) : dv.getInt32(position + 4);
+      const rate = dv.getInt32(position + size - 4);
+      if (rate !== 65536) throw new Mp4ParseError('MOV speed/dwell edits are unsupported. Flatten the file before importing.');
+      if (time === -1 && mediaStart === null) lead += duration;
+      else if (time >= 0 && mediaStart === null) mediaStart = time / timescale;
+      else throw new Mp4ParseError('MOV multi-segment edits are unsupported. Flatten the file before importing.');
+      total += duration; position += size;
+    }
+    if (mediaStart !== null) {
+      const shift = lead - mediaStart;
+      for (let i = 0; i < index.sampleCount; i++) { index.ptsSec[i] += shift; index.dtsSec[i] += shift; }
+      durationSec = total;
+      presentationStartSec = lead;
+    }
+  }
   const kind: ParsedTrack['kind'] =
     handler === 'vide' ? 'video' : handler === 'soun' ? 'audio' : 'other';
   return {
@@ -376,7 +415,9 @@ function parseTrak(dv: DataView, box: BoxRef): ParsedTrack | null {
     codecFourcc: stsd.codecFourcc,
     description: stsd.description,
     timescale,
-    durationSec: mediaDuration / timescale,
+    durationSec,
+    rotationDeg,
+    presentationStartSec,
     index,
   };
 }
@@ -387,7 +428,7 @@ function buildIndex(
   sizes: Uint32Array,
   chunkOffsets: Float64Array,
   syncSamples: Set<number> | null,
-  ctts: Int32Array | null,
+  ctts: Float64Array | null,
   timescale: number,
 ): SampleIndex {
   const sampleCount = sizes.length;
@@ -509,10 +550,14 @@ export function parseMoovBox(moovBytes: Uint8Array): ParsedTrack[] {
   if (moovBytes.byteLength < 16 || fourcc(dv, 4) !== 'moov') {
     throw new Mp4ParseError('parseMoovBox: not a moov box');
   }
+  const children = [...walkBoxes(dv, 8, moovBytes.byteLength)];
+  if (children.some((b) => b.fourcc === 'mvex')) throw new Mp4ParseError('Fragmented MP4/MOV is unsupported. Export a non-fragmented file first.');
+  const mvhd = children.find((b) => b.fourcc === 'mvhd');
+  const movieTimescale = mvhd ? dv.getUint32(fullBody(dv, mvhd) + (dv.getUint8(mvhd.payloadStart) === 1 ? 16 : 8)) : 0;
   const tracks: ParsedTrack[] = [];
   for (const child of walkBoxes(dv, 8, moovBytes.byteLength)) {
     if (child.fourcc === 'trak') {
-      const t = parseTrak(dv, child);
+      const t = parseTrak(dv, child, movieTimescale);
       if (t) tracks.push(t);
     }
   }

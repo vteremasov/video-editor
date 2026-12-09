@@ -7,6 +7,8 @@
 
 export interface SourceTrackInfo {
   /** Index into the demux worker's parsed-track array — stable sample-read handle. */
+  rotationDeg?: number;
+  presentationStartSec?: number;
   trackIdx: number;
   kind: 'video' | 'audio';
   /** WebCodecs-compatible codec string, e.g. 'avc1.640028', 'mp4a.40.2'. */
@@ -23,6 +25,10 @@ export interface SourceTrackInfo {
 }
 
 export interface SourceInfo {
+  /** Still image, decoded only in workers. */
+  imageBlob?: Blob;
+  originalFile?: File;
+  animation?: { starts: number[]; duration: number };
   fileId: string;
   name: string;
   sizeBytes: number;

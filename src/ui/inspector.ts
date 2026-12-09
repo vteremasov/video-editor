@@ -18,14 +18,14 @@ export class InspectorView {
     store.onChange((kind) => {
       // Prop tweaks driven by this panel's own sliders must not rebuild it.
       if (kind === 'props' && this.root.dataset.builtFor === (this.store.selectedClipId ?? '')) return;
-      this.refresh();
+      this.refresh(kind === 'history');
     });
     this.refresh();
   }
 
   refresh(force = false): void {
     const clip = this.store.clipById(this.store.selectedClipId);
-    const signature = clip ? `${clip.id}|${this.store.clips.length}|${this.store.tracks.length}` : 'none';
+    const signature = clip ? `${clip.id}|${this.store.clips.length}|${this.store.tracks.length}|${clip.inPoint}|${clip.outPoint}|${clip.timelineStart}` : 'none';
     if (!force && signature === this.lastSignature) return;
     this.lastSignature = signature;
     this.root.dataset.builtFor = clip?.id ?? '';
@@ -89,7 +89,7 @@ export class InspectorView {
     const sec = document.createElement('section');
     sec.className = 'inspector-section';
     const h = document.createElement('h3');
-    h.textContent = 'Effects (ping-pong FBO chain)';
+    h.textContent = 'Effects';
     sec.appendChild(h);
 
     for (const def of EFFECTS) {
@@ -153,6 +153,7 @@ function slider(
   k.textContent = label;
   const input = document.createElement('input');
   input.type = 'range';
+  input.setAttribute('aria-label', label);
   input.min = String(min);
   input.max = String(max);
   input.step = String(stepSize);

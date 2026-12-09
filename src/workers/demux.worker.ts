@@ -13,6 +13,7 @@
  *     SourceInfo summary for UI purposes.
  */
 
+import { webpAnimation, imageDecoder } from '../shared/webp';
 import { indexMp4File } from '../shared/mp4-index';
 import type { ParsedTrack } from '../shared/mp4-parse';
 import type { SourceInfo } from '../shared/source-info';
@@ -48,7 +49,7 @@ function cacheGet(key: string, start: number, end: number): ArrayBuffer | null {
     if (e.key === key && e.start <= start && e.end >= end) {
       rangeCache.splice(i, 1); // MRU bump
       rangeCache.push(e);
-      return e.buffer;
+      return start === e.start && end === e.end ? e.buffer : e.buffer.slice(start - e.start, end - e.start);
     }
   }
   return null;
@@ -98,10 +99,40 @@ wctx.onmessage = (e: MessageEvent<ToDemuxMessage>): void => {
 
 async function indexFile(fileId: string, file: File): Promise<void> {
   try {
+    if (/\.webp$/i.test(file.name) || file.type === 'image/webp') {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const animation = webpAnimation(bytes);
+      if (animation) { const decoder = imageDecoder(bytes); try { await decoder.tracks.ready; const result = await decoder.decode({ frameIndex: 0 }); result.image.close(); } finally { decoder.close(); } }
+      const bitmap = await createImageBitmap(file);
+      const { width, height } = bitmap;
+      bitmap.close();
+      const info: SourceInfo = {
+        fileId, name: file.name, sizeBytes: file.size, durationSec: animation?.duration ?? 5, imageBlob: file, originalFile: file, animation,
+        tracks: [{ trackIdx: 0, kind: 'video', codecString: 'webp', description: null,
+          width, height, sampleRate: 0, channelCount: 0, durationSec: animation?.duration ?? 5, sampleCount: 1, keyframeCount: 1 }],
+      };
+      sources.set(fileId, { info, file, parsed: [] });
+      post({ type: 'indexed', fileId, info });
+      return;
+    }
+    if (!/\.(mp4|mov|m4v|m4a)$/i.test(file.name)) {
+      throw new Error('Unsupported file. Import MP4, MOV, M4A or a WebP image.');
+    }
     const { info, parsed, bytesRead } = await indexMp4File(file, (fraction) => {
       post({ type: 'index-progress', fileId, fraction });
     });
     info.fileId = fileId;
+    info.originalFile = file;
+    for (const track of info.tracks) {
+      let supported = false;
+      try {
+        const config = track.kind === 'video'
+          ? await VideoDecoder.isConfigSupported({ codec: track.codecString, description: track.description ?? undefined })
+          : await AudioDecoder.isConfigSupported({ codec: track.codecString, description: track.description ?? undefined, sampleRate: track.sampleRate, numberOfChannels: track.channelCount });
+        supported = config.supported === true;
+      } catch { /* Invalid and unavailable codecs share an actionable import error. */ }
+      if (!supported) throw new Error(`${file.name}: ${track.kind} codec ${track.codecString} is not supported in this browser. Convert to H.264 video with AAC audio in MP4 or MOV.`);
+    }
     sources.set(fileId, { info, file, parsed });
     // Log-only: proves the "never load the whole file" property at runtime.
     console.info(`[demux] indexed ${file.name}: read ${(bytesRead / 1024 / 1024).toFixed(1)}MB of ${(file.size / 1024 / 1024).toFixed(1)}MB`);

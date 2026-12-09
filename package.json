@@ -12,7 +12,12 @@
     "test:mp4": "esbuild scripts/test-mp4-parse.ts --bundle --platform=node --format=cjs --outfile=.tmp/test-mp4.cjs && node .tmp/test-mp4.cjs",
     "test:index": "esbuild scripts/test-demux-index.ts --bundle --platform=node --format=cjs --outfile=.tmp/test-demux-index.cjs && node .tmp/test-demux-index.cjs",
     "test:mixer": "esbuild scripts/test-mixer.ts --bundle --platform=node --format=cjs --outfile=.tmp/test-mixer.cjs && node .tmp/test-mixer.cjs",
-    "test:e2e": "node scripts/e2e-smoke.mjs"
+    "test:e2e": "node scripts/e2e-smoke.mjs",
+    "test:store": "esbuild scripts/test-store.ts --bundle --platform=node --format=cjs --outfile=.tmp/test-store.cjs && node .tmp/test-store.cjs",
+    "test:formats": "node scripts/e2e-formats.mjs",
+    "test:project": "esbuild scripts/test-project.ts --bundle --platform=node --format=esm --outfile=.tmp/test-project.mjs && node .tmp/test-project.mjs",
+    "test:mov": "esbuild scripts/test-mov.ts --bundle --platform=node --format=esm --outfile=.tmp/test-mov.mjs && node .tmp/test-mov.mjs",
+    "test:workflows": "node scripts/e2e-workflows.mjs"
   },
   "devDependencies": {
     "puppeteer-core": "^26.0.0",
