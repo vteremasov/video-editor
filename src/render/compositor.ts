@@ -45,7 +45,7 @@ void main() {
   // Image v=0 is the TOP row; corner bit1=0 is the top edge (pixel y-down).
   float fy = float((gl_VertexID >> 1) & 1);
   vUV = vec2(mix(uUVRect.x, uUVRect.z, float(gl_VertexID & 1)),
-             mix(uUVRect.w, uUVRect.y, 1.0 - fy));
+             mix(uUVRect.y, uUVRect.w, fy));
 }`;
 
 const CLIP_FS = `#version 300 es
@@ -75,9 +75,10 @@ uniform vec4 uCrop; // x, yTop, x1, yBottom — normalized, top-left origin (UI 
 in vec2 vUV;
 out vec4 outColor;
 void main() {
-  // vUV.y=0 is the canvas BOTTOM; map it to the crop rect's bottom edge.
+  // Scene FBO textures use bottom-left UVs; the UI crop uses top-left coordinates.
+  // Convert the crop bounds, not the fullscreen quad, to preserve orientation.
   vec2 uv = vec2(mix(uCrop.x, uCrop.z, vUV.x),
-                 mix(uCrop.w, uCrop.y, vUV.y));
+                 mix(1.0 - uCrop.w, 1.0 - uCrop.y, vUV.y));
   outColor = texture(uTex, uv);
 }`;
 

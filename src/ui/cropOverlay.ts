@@ -109,7 +109,9 @@ export class CropOverlay {
   refresh(): void {
     const c = this.store.outputCrop;
     const full = c.x <= 0.0001 && c.y <= 0.0001 && c.w >= 0.9999 && c.h >= 0.9999;
-    this.rectEl.style.display = full ? 'none' : 'block';
+    // Selected clips show their own transform handles; do not confuse them with output-crop handles.
+    const selectedVideo = this.store.clipById(this.store.selectedClipId)?.kind === 'video';
+    this.rectEl.style.display = full || selectedVideo ? 'none' : 'block';
     this.rectEl.style.left = `${c.x * 100}%`;
     this.rectEl.style.top = `${c.y * 100}%`;
     this.rectEl.style.width = `${c.w * 100}%`;

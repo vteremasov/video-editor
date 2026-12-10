@@ -22,6 +22,7 @@ import { EditorStore } from './ui/store';
 import { TimelineView } from './ui/timeline';
 import { InspectorView } from './ui/inspector';
 import { setupProjects } from './ui/projects';
+import { CanvasTransforms } from './ui/canvasTransforms';
 import { CropOverlay } from './ui/cropOverlay';
 
 /** An empty project has no playable duration. */
@@ -74,6 +75,7 @@ if (!crossOriginIsolated) {
 // ── SharedArrayBuffer control plane + workers ───────────────────────────────
 const { sab, ctrl } = createStateBridge();
 ctrl.duration = EMPTY_DURATION_SEC;
+const canvasTransforms = new CanvasTransforms(stageWrap, store, () => ctrl.playhead);
 
 /** Audio ring-buffer SAB: Render Worker produces PCM, AudioWorklet consumes. */
 const audioSab = createAudioSab();
@@ -395,6 +397,7 @@ function uiTick(nowMs: number): void {
     lastPlayLabel = playLabel;
   }
 
+  canvasTransforms.update();
   timeline.updatePlayhead(); // transform-only playhead mirror + follow
 
   // ── Publish the audio-derived clock for the worker's A/V sync ────────────

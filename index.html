@@ -23,14 +23,14 @@
         <div class="panel-heading">Project media <span id="media-count">0</span></div>
         <label class="import-placement">Import placement<select id="import-placement"><option value="append">Append to sequence</option><option value="overlay">Overlay on new tracks</option></select></label>
         <div id="media-list"><p class="muted">Your imported files will appear here.</p></div>
-        <button id="library-import" class="import-zone" type="button"><span>＋</span> Add your media<small>MP4, MOV, M4A & WebP</small></button>
+        <button id="library-import" class="import-zone" type="button"><span>＋</span> Add your media<small>MP4, MOV, WebM, M4A & WebP</small></button>
         <div class="library-bottom"><span class="eyebrow">A LITTLE HELP</span><p>Drag clip edges to trim.<br>Select a clip to make it yours.</p><div><kbd>Space</kbd> Play / pause</div><div><kbd>S</kbd> Split clip</div><div><kbd>Del</kbd> Delete clip</div></div>
       </aside>
       <main id="preview-panel">
         <div class="panel-heading">Preview <span id="preview-detail">No media selected</span></div>
         <div id="stage-wrap">
           <canvas id="viewport" aria-label="Video preview"></canvas>
-          <div id="empty-stage"><div class="empty-icon">▻</div><span class="eyebrow">YOUR NEXT STORY STARTS HERE</span><h2>A blank canvas.<br>Endless possibilities.</h2><p>Drop your media here and bring it together.</p><button id="empty-import" class="primary" type="button">＋ Import media</button><button id="demo-btn" class="text-button" type="button">Try a sample project →</button><small>MP4 · MOV · M4A · WebP images</small></div>
+          <div id="empty-stage"><div class="empty-icon">▻</div><span class="eyebrow">YOUR NEXT STORY STARTS HERE</span><h2>A blank canvas.<br>Endless possibilities.</h2><p>Drop your media here and bring it together.</p><button id="empty-import" class="primary" type="button">＋ Import media</button><button id="demo-btn" class="text-button" type="button">Try a sample project →</button><small>MP4 · MOV · WebM · M4A · WebP</small></div>
         </div>
         <div class="preview-caption"><span>Preview canvas</span><span id="project-summary">Ready when you are</span></div>
       </main>
@@ -74,26 +74,7 @@
       <div class="dialog-actions"><button id="export-close" type="button">Close</button><button id="export-cancel" type="button" hidden>Cancel export</button><button id="export-confirm" class="primary" type="button">Choose file & export</button></div>
     </dialog>
 
-    <!-- Cross-origin isolation for static hosting: GitHub Pages cannot send
-         COOP/COEP headers, so a same-origin service worker injects them and
-         the page reloads once. No-op on dev/preview (Vite sends the headers). -->
-    <script>
-      (function () {
-        if (window.crossOriginIsolated || !('serviceWorker' in navigator)) return;
-        var RELOAD_KEY = 'ved-coi-reloaded';
-        navigator.serviceWorker.register('coi-sw.js').then(function () {
-          function maybeReload() {
-            if (window.crossOriginIsolated) return;
-            if (sessionStorage.getItem(RELOAD_KEY)) return; // never reload-loop
-            sessionStorage.setItem(RELOAD_KEY, '1');
-            location.reload();
-          }
-          if (navigator.serviceWorker.controller) { maybeReload(); return; }
-          navigator.serviceWorker.addEventListener('controllerchange', maybeReload, { once: true });
-          setTimeout(maybeReload, 2000); // clients.claim() fallback
-        }).catch(function () { /* registration failed — main.ts reports why */ });
-      })();
-    </script>
-    <script type="module" src="/src/main.ts"></script>
+    <!-- Bootstrap establishes isolation on static hosts before starting workers. -->
+    <script type="module" src="/src/bootstrap.ts"></script>
   </body>
 </html>

@@ -55,6 +55,8 @@ export interface ParsedTrack {
 }
 
 export class Mp4ParseError extends Error {}
+/** Signals that the caller should use a fragment-aware packet importer. */
+export class FragmentedMp4Error extends Mp4ParseError {}
 
 // ── Low-level helpers ───────────────────────────────────────────────────────
 
@@ -551,7 +553,7 @@ export function parseMoovBox(moovBytes: Uint8Array): ParsedTrack[] {
     throw new Mp4ParseError('parseMoovBox: not a moov box');
   }
   const children = [...walkBoxes(dv, 8, moovBytes.byteLength)];
-  if (children.some((b) => b.fourcc === 'mvex')) throw new Mp4ParseError('Fragmented MP4/MOV is unsupported. Export a non-fragmented file first.');
+  if (children.some((b) => b.fourcc === 'mvex')) throw new FragmentedMp4Error('Fragmented MP4/MOV requires packet indexing.');
   const mvhd = children.find((b) => b.fourcc === 'mvhd');
   const movieTimescale = mvhd ? dv.getUint32(fullBody(dv, mvhd) + (dv.getUint8(mvhd.payloadStart) === 1 ? 16 : 8)) : 0;
   const tracks: ParsedTrack[] = [];

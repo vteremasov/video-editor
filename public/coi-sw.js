@@ -8,19 +8,19 @@
  * the app becomes isolated even on Pages (same technique as the public-domain
  * gsob/coi-serviceworker).
  *
- * Registered from index.html only when `window.crossOriginIsolated` is false;
- * after activation the page reloads once so the intercepted navigation
- * carries the headers. On dev/preview (Vite sends the headers) it never runs.
+ * Registered by bootstrap.ts before the editor starts. Existing registrations
+ * are checked for updates even after isolation succeeds; fresh static-host
+ * visits reload once after activation. Vite dev/preview already send headers.
  */
 
-self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('install', (event) => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 
 self.addEventListener('fetch', (event) => {
   const { request } = event;
-  // Only navigation requests need the isolation headers; every subresource of
-  // this app is same-origin and passes through untouched.
-  if (request.mode !== 'navigate') return;
+  // Dedicated workers also need COEP on their script responses to share memory
+  // with the document. Apply the policy to all same-origin resources, not just HTML.
+  if (new URL(request.url).origin !== self.location.origin) return;
 
   event.respondWith(
     fetch(request).then((response) => {
@@ -29,6 +29,7 @@ self.addEventListener('fetch', (event) => {
       const headers = new Headers(response.headers);
       headers.set('Cross-Origin-Opener-Policy', 'same-origin');
       headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
+      headers.set('Cross-Origin-Resource-Policy', 'same-origin');
       return new Response(response.body, {
         status: response.status,
         statusText: response.statusText,

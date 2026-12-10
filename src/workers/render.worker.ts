@@ -455,6 +455,7 @@ async function startExport(
   const exportGraph = structuredClone(graph);
   const exportDecoders = new Map<string, SourceVideoDecoder>();
   let exportGl: WebGL2RenderingContext | null = null;
+  let releaseExportContext = (): void => {};
   const exp = new Exporter({
     graph: exportGraph,
     fps,
@@ -496,6 +497,7 @@ async function startExport(
       });
       if (!g2) throw new Error('export: WebGL2 context unavailable');
       exportGl = g2;
+      releaseExportContext = () => { g2.getExtension('WEBGL_lose_context')?.loseContext(); };
       return new Compositor(g2);
     }, handle ? undefined : (bytes) => {
       // Memory mode (e2e): hand the muxed bytes back to the Main Thread.
@@ -508,6 +510,7 @@ async function startExport(
     else post({ type: 'export-error', message: err instanceof Error ? err.message : String(err) });
   } finally {
     for (const decoder of exportDecoders.values()) decoder.dispose();
+    releaseExportContext();
     exporter = null;
     exportMode = false;
   }

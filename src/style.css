@@ -372,3 +372,12 @@ progress { width: 100%; accent-color: var(--accent); margin-top: 12px; }
 #statusbar #status { flex: 1; border: 0; min-width: 0; }
 #statusbar #save-status { display: inline-block; flex: 0 1 270px; max-width: 35%; text-align: right; padding-right: 18px; color: var(--dim); font-size: 10px; }
 .recovery-pending #main-row, .recovery-pending #timeline, .recovery-pending #transport, .recovery-pending #topbar button { pointer-events: none; opacity: .5; }
+.transform-outline { position: absolute; top: 0; left: 0; border: 1px solid #d6c7ff; box-shadow: 0 0 0 1px #211a3180; transform-origin: 0 0; pointer-events: none; z-index: 6; }
+.transform-handle, .transform-rotation { position: absolute; pointer-events: auto; min-height: 0; padding: 0; width: 11px; height: 11px; border: 1px solid #63537e; background: #e8ddff; border-radius: 2px; touch-action: none; }
+.transform-handle.nw { top: 0; left: 0; cursor: nwse-resize; } .transform-handle.ne { top: 0; right: 0; cursor: nesw-resize; }
+.transform-handle.sw { bottom: 0; left: 0; cursor: nesw-resize; } .transform-handle.se { bottom: 0; right: 0; cursor: nwse-resize; }
+.transform-rotation { top: 12px; left: calc(50% - 12px); border-radius: 50%; width: 24px; height: 24px; color: #241a3e; cursor: grab; }
+.canvas-transform-toolbar { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; padding: 6px 10px; border: 1px solid #51445d; border-radius: 8px; background: #18151feb; color: #d3cadf; font-size: 10px; white-space: nowrap; z-index: 7; }
+.canvas-transform-toolbar button { font-size: 10px; min-height: 26px; padding: 4px 8px; }
+#viewport { touch-action: none; }
+@media (max-width: 800px) { .canvas-transform-toolbar span { display: none; } }

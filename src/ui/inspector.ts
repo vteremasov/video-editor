@@ -17,8 +17,8 @@ export class InspectorView {
   constructor(private root: HTMLElement, private store: EditorStore) {
     store.onChange((kind) => {
       // Prop tweaks driven by this panel's own sliders must not rebuild it.
-      if (kind === 'props' && this.root.dataset.builtFor === (this.store.selectedClipId ?? '')) return;
-      this.refresh(kind === 'history');
+      if (kind === 'props' && this.root.dataset.builtFor === (this.store.selectedClipId ?? '') && this.root.contains(document.activeElement)) return;
+      this.refresh(kind === 'history' || kind === 'props');
     });
     this.refresh();
   }

@@ -17,10 +17,11 @@ interface WindowWithPicker extends Window {
 
 const MEDIA_TYPES = [
   {
-    description: 'MP4, MOV, M4A and WebP',
+    description: 'MP4, MOV, WebM, M4A and WebP',
     accept: {
       'video/mp4': ['.mp4', '.m4v'],
       'video/quicktime': ['.mov'],
+      'video/webm': ['.webm'],
       'image/webp': ['.webp'],
       'audio/mp4': ['.m4a'],
     },
@@ -34,7 +35,7 @@ export async function pickMediaFile(): Promise<File | null> {
     return new Promise((resolve) => {
       const input = document.createElement('input');
       input.type = 'file';
-      input.accept = '.mp4,.mov,.m4v,.m4a,.webp';
+      input.accept = '.mp4,.mov,.webm,.m4v,.m4a,.webp';
       input.addEventListener('cancel', () => resolve(null), { once: true });
       input.addEventListener('change', () => resolve(input.files?.[0] ?? null), { once: true });
       input.click();

@@ -10,7 +10,16 @@ try {
   page.on('dialog', dialog => dialog.accept());
   await page.setViewport({ width: 1440, height: 960 });
   const errors = []; page.on('pageerror', e => errors.push(String(e)));
-  async function boot() { await page.goto(`${base}?e2e=1`, { waitUntil: 'networkidle0' }); await page.waitForFunction(() => window.__ved); }
+  async function boot() {
+    await page.goto(`${base}?e2e=1`, { waitUntil: 'networkidle0' });
+    await page.waitForFunction(() => window.__ved);
+    // Each format case starts fresh; recovery itself is covered in e2e-workflows.
+    await page.waitForFunction(() => document.querySelector('#save-status').textContent === 'Autosave ready' || !document.querySelector('#recovery-notice').hidden);
+    if (await page.$eval('#recovery-notice', el => !el.hidden)) {
+      await page.click('#discard-recovery');
+      await page.waitForFunction(() => document.querySelector('#recovery-notice').hidden);
+    }
+  }
   async function load(name) {
     await page.evaluate(async (name) => { const r = await fetch(`media/${name}`); if (!r.ok) throw new Error('fixture missing'); window.__ved.openMediaFile(new File([await r.blob()], name)); }, name);
     await page.waitForFunction(() => window.__ved.store.clips.length > 0);

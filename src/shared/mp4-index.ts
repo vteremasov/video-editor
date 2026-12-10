@@ -23,7 +23,7 @@
 
 import { createFile, MP4BoxBuffer } from 'mp4box';
 import type { Movie } from 'mp4box';
-import { parseMoovBox, validateDescription } from './mp4-parse';
+import { parseMoovBox, validateDescription, FragmentedMp4Error } from './mp4-parse';
 import type { ParsedTrack } from './mp4-parse';
 import type { SourceInfo, SourceTrackInfo } from './source-info';
 
@@ -112,7 +112,7 @@ export async function indexMp4File(
 
     for (const hit of walkRegion(buf, pos, fileSize)) {
       if (hit.fourcc === 'moof') {
-        throw new Error('fragmented MP4 (moov) is not supported by this pipeline');
+        throw new FragmentedMp4Error('Fragmented MP4/MOV requires packet indexing.');
       }
       if (hit.fourcc === 'moov') {
         if (hit.absStart + hit.size > end) {

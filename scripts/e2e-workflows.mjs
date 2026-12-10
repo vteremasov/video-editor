@@ -77,14 +77,23 @@ try {
  assert.equal(await page.evaluate(async()=>(await window.testExportHandle.getFile()).size),uiBytes.length,'cancelled disk export retains previous file');
  await page.click('#export-close');
  console.log('Export dialog settings and atomic disk cancellation passed');
- for (const name of ['test-unsupported-prores.mov','test-fragmented.mp4']) {
+ for (const name of ['test-unsupported-prores.mov']) {
    const before=await page.evaluate(()=>window.__ved.store.clips.length);
    await page.evaluate(async name=>{const r=await fetch(`media/${name}`);window.__ved.openMediaFile(new File([await r.blob()],name));},name);
    await page.waitForFunction(()=>document.querySelector('#status').textContent.startsWith('Could not import media:'));
-   const message=await page.$eval('#status',e=>e.textContent);assert.match(message,/Convert|non-fragmented/);
+   const message=await page.$eval('#status',e=>e.textContent);assert.match(message,/Convert/);
    assert.equal(await page.evaluate(()=>window.__ved.store.clips.length),before);
    await page.evaluate(()=>document.querySelector('#status').textContent='Ready');
  }
- console.log('Unsupported MOV codec and fragmented container fail clearly without changing project');
+ console.log('Unsupported MOV codec fails clearly without changing project');
+ await clean(); await load('test-overlap.mp4');
+ await page.evaluate(()=>{const s=window.__ved.store;s.trimClipRight(s.clips[0].id,.1);window.__ved.ctrl.requestSeek(0);}); await wait(300);
+ for (let i=0;i<12;i++) {await page.evaluate(()=>window.__ved.exportToMemory({width:160,height:90,fps:24})); await page.waitForFunction(()=>document.querySelector('#export-detail').textContent==='Export complete.');}
+ await page.evaluate(()=>window.__ved.ctrl.requestSeek(.05));await wait(600);
+ const finalBox=await (await page.$('#stage-wrap')).boundingBox();
+ const finalShot=await page.screenshot({encoding:'base64',clip:finalBox});
+ const center=await page.evaluate(async data=>{const bitmap=await createImageBitmap(await(await fetch(`data:image/png;base64,${data}`)).blob());const canvas=new OffscreenCanvas(bitmap.width,bitmap.height);const ctx=canvas.getContext('2d');ctx.drawImage(bitmap,0,0);return Array.from(ctx.getImageData(Math.floor(bitmap.width/2),Math.floor(bitmap.height/2),1,1).data);},finalShot);
+ assert.ok(center[0]>180&&center[1]<70&&center[2]<70,`preview still renders after repeated exports: ${center}`);
+ console.log('Preview remains healthy after repeated exports');
  await page.screenshot({path:'.tmp/editor-workflows.png'});assert.deepEqual(errors,[]);
 }finally{await browser.close();}

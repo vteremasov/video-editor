@@ -26,6 +26,10 @@ jobs:
       # `npm run build` = strict typecheck (tsc --noEmit) + vite build.
       - run: npm ci
       - run: npm run build
+      - name: Verify static-host startup, workers and export
+        run: npm run test:pages
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

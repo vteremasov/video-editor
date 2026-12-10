@@ -17,7 +17,13 @@
     "test:formats": "node scripts/e2e-formats.mjs",
     "test:project": "esbuild scripts/test-project.ts --bundle --platform=node --format=esm --outfile=.tmp/test-project.mjs && node .tmp/test-project.mjs",
     "test:mov": "esbuild scripts/test-mov.ts --bundle --platform=node --format=esm --outfile=.tmp/test-mov.mjs && node .tmp/test-mov.mjs",
-    "test:workflows": "node scripts/e2e-workflows.mjs"
+    "test:workflows": "node scripts/e2e-workflows.mjs",
+    "test:webm": "esbuild scripts/test-webm.ts --bundle --platform=node --format=esm --outfile=.tmp/test-webm.mjs && node .tmp/test-webm.mjs",
+    "test:orientation": "node scripts/e2e-orientation.mjs",
+    "test:canvas": "node scripts/e2e-canvas.mjs",
+    "test:fragmented": "esbuild scripts/test-fragmented.ts --bundle --platform=node --format=esm --outfile=.tmp/test-fragmented.mjs && node .tmp/test-fragmented.mjs",
+    "test:fragmented-browser": "node scripts/e2e-fragmented.mjs",
+    "test:pages": "node scripts/e2e-pages.mjs"
   },
   "devDependencies": {
     "puppeteer-core": "^26.0.0",

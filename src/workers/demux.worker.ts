@@ -14,6 +14,8 @@
  */
 
 import { webpAnimation, imageDecoder } from '../shared/webp';
+import { PacketSource } from '../shared/packet-index';
+import { FragmentedMp4Error } from '../shared/mp4-parse';
 import { indexMp4File } from '../shared/mp4-index';
 import type { ParsedTrack } from '../shared/mp4-parse';
 import type { SourceInfo } from '../shared/source-info';
@@ -28,6 +30,7 @@ interface IndexedSource {
   info: SourceInfo;
   file: File;
   parsed: ParsedTrack[];
+  packetSource?: PacketSource;
 }
 
 const sources = new Map<string, IndexedSource>();
@@ -89,6 +92,7 @@ wctx.onmessage = (e: MessageEvent<ToDemuxMessage>): void => {
       dataPort.start();
       break;
     case 'close': {
+      sources.get(msg.fileId)?.packetSource?.dispose();
       sources.delete(msg.fileId);
       cachePurgeSource(msg.fileId);
       dataPort?.postMessage({ type: 'drop-source', sourceId: msg.fileId } satisfies DataToDemux);
@@ -96,6 +100,32 @@ wctx.onmessage = (e: MessageEvent<ToDemuxMessage>): void => {
     }
   }
 };
+
+async function validateCodecs(info: SourceInfo): Promise<void> {
+  for (const track of info.tracks) {
+    let supported = false;
+    try {
+      const config = track.kind === 'video'
+        ? await VideoDecoder.isConfigSupported({ codec: track.codecString, description: track.description ?? undefined })
+        : await AudioDecoder.isConfigSupported({ codec: track.codecString, description: track.description ?? undefined, sampleRate: track.sampleRate, numberOfChannels: track.channelCount });
+      supported = config.supported === true;
+    } catch { /* Invalid and unavailable codecs share an actionable import error. */ }
+    if (!supported) throw new Error(`${info.name}: ${track.kind} codec ${track.codecString} is not supported in this browser. Convert to H.264 video with AAC audio in MP4 or MOV.`);
+  }
+}
+
+async function indexPackets(fileId: string, file: File, format: 'webm' | 'isobmff'): Promise<void> {
+  const packetSource = new PacketSource(file, format);
+  try {
+    await packetSource.index((fraction) => post({ type: 'index-progress', fileId, fraction }));
+    packetSource.info.fileId = fileId;
+    await validateCodecs(packetSource.info);
+    sources.get(fileId)?.packetSource?.dispose();
+    sources.set(fileId, { info: packetSource.info, file, parsed: [], packetSource });
+    postToRender({ type: 'index-data', sourceId: fileId, tracks: packetSource.indexes });
+    post({ type: 'indexed', fileId, info: packetSource.info });
+  } catch (error) { packetSource.dispose(); throw error; }
+}
 
 async function indexFile(fileId: string, file: File): Promise<void> {
   try {
@@ -115,24 +145,25 @@ async function indexFile(fileId: string, file: File): Promise<void> {
       post({ type: 'indexed', fileId, info });
       return;
     }
-    if (!/\.(mp4|mov|m4v|m4a)$/i.test(file.name)) {
-      throw new Error('Unsupported file. Import MP4, MOV, M4A or a WebP image.');
+    if (/\.webm$/i.test(file.name) || /^(video|audio)\/webm$/.test(file.type)) {
+      await indexPackets(fileId, file, 'webm');
+      return;
     }
-    const { info, parsed, bytesRead } = await indexMp4File(file, (fraction) => {
-      post({ type: 'index-progress', fileId, fraction });
-    });
+    if (!/\.(mp4|mov|m4v|m4a)$/i.test(file.name)) {
+      throw new Error('Unsupported file. Import MP4, MOV, WebM, M4A or a WebP image.');
+    }
+    let indexed: Awaited<ReturnType<typeof indexMp4File>>;
+    try {
+      indexed = await indexMp4File(file, (fraction) => post({ type: 'index-progress', fileId, fraction }));
+    } catch (error) {
+      if (!(error instanceof FragmentedMp4Error)) throw error;
+      await indexPackets(fileId, file, 'isobmff');
+      return;
+    }
+    const { info, parsed, bytesRead } = indexed;
     info.fileId = fileId;
     info.originalFile = file;
-    for (const track of info.tracks) {
-      let supported = false;
-      try {
-        const config = track.kind === 'video'
-          ? await VideoDecoder.isConfigSupported({ codec: track.codecString, description: track.description ?? undefined })
-          : await AudioDecoder.isConfigSupported({ codec: track.codecString, description: track.description ?? undefined, sampleRate: track.sampleRate, numberOfChannels: track.channelCount });
-        supported = config.supported === true;
-      } catch { /* Invalid and unavailable codecs share an actionable import error. */ }
-      if (!supported) throw new Error(`${file.name}: ${track.kind} codec ${track.codecString} is not supported in this browser. Convert to H.264 video with AAC audio in MP4 or MOV.`);
-    }
+    await validateCodecs(info);
     sources.set(fileId, { info, file, parsed });
     // Log-only: proves the "never load the whole file" property at runtime.
     console.info(`[demux] indexed ${file.name}: read ${(bytesRead / 1024 / 1024).toFixed(1)}MB of ${(file.size / 1024 / 1024).toFixed(1)}MB`);
@@ -162,6 +193,7 @@ async function indexFile(fileId: string, file: File): Promise<void> {
 function onDataMessage(e: MessageEvent<DataToDemux>): void {
   const msg = e.data;
   if (msg.type === 'drop-source') {
+    sources.get(msg.sourceId)?.packetSource?.dispose();
     sources.delete(msg.sourceId);
     cachePurgeSource(msg.sourceId);
     return;
@@ -176,6 +208,11 @@ function onDataMessage(e: MessageEvent<DataToDemux>): void {
 async function serveSamples(req: Extract<DataToDemux, { type: 'read-samples' }>): Promise<void> {
   const src = sources.get(req.sourceId);
   if (!src) throw new Error(`unknown source ${req.sourceId}`);
+  if (src.packetSource) {
+    const batch = await src.packetSource.readSamples(req.trackIdx, req.first, req.count);
+    postToRender({ type: 'samples-data', reqId: req.reqId, sourceId: req.sourceId, trackIdx: req.trackIdx, ...batch });
+    return;
+  }
   const track = src.parsed[req.trackIdx];
   if (!track) throw new Error(`unknown trackIdx ${req.trackIdx} for ${req.sourceId}`);
 

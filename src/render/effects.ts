@@ -36,7 +36,7 @@ out vec2 vUV;
 void main() {
   vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
   gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
-  vUV = corner; // texture v=0 is the top row (texImage2D order) → NDC y-up handled by RT sampling
+  vUV = corner; // FBO textures and NDC both start at the bottom; blits must not flip.
 }`;
 
 // ── 1. Color Grading ────────────────────────────────────────────────────────
